@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  currentLeader, diffEvents, health, replicationLag,
+  currentLeader, diffEvents, health, labelNodes, replicationLag,
   type ClusterEvent, type NodeStatus, type Sample,
 } from "./cluster";
 
@@ -23,21 +23,13 @@ function useCluster(endpoints: string[]) {
   const [samples, setSamples] = useState<Sample[]>([]);
   const [events, setEvents] = useState<ClusterEvent[]>([]);
   const last = useRef<Sample | null>(null);
+  const known = useRef<(string | undefined)[]>([]);
   useEffect(() => {
     let alive = true;
     const tick = async () => {
       const results = await Promise.all(endpoints.map(fetchStatus));
       if (!alive) return;
-      const nodes: Sample["nodes"] = {};
-      results.forEach((st, i) => (nodes[st?.id ?? `#${i + 1}`] = st));
-      // Keep a stable id for endpoints that are down.
-      endpoints.forEach((_, i) => {
-        const prevId = last.current && Object.keys(last.current.nodes)[i];
-        if (!results[i] && prevId && !(prevId in nodes)) {
-          nodes[prevId] = null;
-          delete nodes[`#${i + 1}`];
-        }
-      });
+      const nodes = labelNodes(results, known.current);
       const s: Sample = { at: Date.now(), nodes };
       const ev = diffEvents(last.current, s);
       last.current = s;

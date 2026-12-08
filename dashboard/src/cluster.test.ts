@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { currentLeader, diffEvents, health, replicationLag, splitBrain, type NodeStatus, type Sample } from "./cluster";
+import { currentLeader, diffEvents, health, labelNodes, replicationLag, splitBrain, type NodeStatus, type Sample } from "./cluster";
 
 function node(id: string, role: NodeStatus["role"], term: number, extra: Partial<NodeStatus> = {}): NodeStatus {
   return {
@@ -10,6 +10,20 @@ function node(id: string, role: NodeStatus["role"], term: number, extra: Partial
 }
 
 const sample = (nodes: Sample["nodes"], at = 0): Sample => ({ at, nodes });
+
+describe("labelNodes", () => {
+  it("keeps a down node's name across many polls, in endpoint order", () => {
+    const known: (string | undefined)[] = [];
+    const up = [node("n1", "follower", 1), node("n2", "follower", 1), node("n3", "leader", 1)];
+    expect(Object.keys(labelNodes(up, known))).toEqual(["n1", "n2", "n3"]);
+    for (let poll = 0; poll < 3; poll++) {
+      const s = labelNodes([up[0], up[1], null], known);
+      expect(Object.keys(s)).toEqual(["n1", "n2", "n3"]); // not "#3", and not reordered
+      expect(s.n3).toBeNull();
+    }
+    expect(Object.keys(labelNodes([null, up[1], up[2]], []))).toEqual(["#1", "n2", "n3"]); // never seen: a slot
+  });
+});
 
 describe("cluster state", () => {
   it("picks the leader with the highest term", () => {
