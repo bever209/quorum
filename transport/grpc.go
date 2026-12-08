@@ -120,7 +120,7 @@ func (g *GRPC) RequestVote(ctx context.Context, to string, a *raft.RequestVoteAr
 	if err != nil {
 		return nil, err
 	}
-	r, err := c.RequestVote(ctx, &api.RequestVoteRequest{Term: a.Term, CandidateId: a.CandidateID, LastLogIndex: a.LastLogIndex, LastLogTerm: a.LastLogTerm, PreVote: a.PreVote})
+	r, err := c.RequestVote(ctx, &api.RequestVoteRequest{Term: a.Term, CandidateId: a.CandidateID, LastLogIndex: a.LastLogIndex, LastLogTerm: a.LastLogTerm, PreVote: a.PreVote, Transfer: a.Transfer})
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +160,18 @@ func (g *GRPC) InstallSnapshot(ctx context.Context, to string, a *raft.InstallSn
 	return &raft.InstallSnapshotReply{Term: r.Term}, nil
 }
 
+func (g *GRPC) TimeoutNow(ctx context.Context, to string, a *raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
+	c, err := g.client(to)
+	if err != nil {
+		return nil, err
+	}
+	r, err := c.TimeoutNow(ctx, &api.TimeoutNowRequest{Term: a.Term, LeaderId: a.LeaderID})
+	if err != nil {
+		return nil, err
+	}
+	return &raft.TimeoutNowReply{Term: r.Term}, nil
+}
+
 // RaftServer exposes a node's RPC handlers over gRPC.
 type RaftServer struct {
 	api.UnimplementedRaftServer
@@ -167,7 +179,7 @@ type RaftServer struct {
 }
 
 func (s *RaftServer) RequestVote(_ context.Context, r *api.RequestVoteRequest) (*api.RequestVoteResponse, error) {
-	rep := s.Node.HandleRequestVote(&raft.RequestVoteArgs{Term: r.Term, CandidateID: r.CandidateId, LastLogIndex: r.LastLogIndex, LastLogTerm: r.LastLogTerm, PreVote: r.PreVote})
+	rep := s.Node.HandleRequestVote(&raft.RequestVoteArgs{Term: r.Term, CandidateID: r.CandidateId, LastLogIndex: r.LastLogIndex, LastLogTerm: r.LastLogTerm, PreVote: r.PreVote, Transfer: r.Transfer})
 	return &api.RequestVoteResponse{Term: rep.Term, VoteGranted: rep.VoteGranted}, nil
 }
 
@@ -190,4 +202,9 @@ func (s *RaftServer) InstallSnapshot(_ context.Context, r *api.InstallSnapshotRe
 	}
 	rep := s.Node.HandleInstallSnapshot(&raft.InstallSnapshotArgs{Term: r.Term, LeaderID: r.LeaderId, Snapshot: snap})
 	return &api.InstallSnapshotResponse{Term: rep.Term}, nil
+}
+
+func (s *RaftServer) TimeoutNow(_ context.Context, r *api.TimeoutNowRequest) (*api.TimeoutNowResponse, error) {
+	rep := s.Node.HandleTimeoutNow(&raft.TimeoutNowArgs{Term: r.Term, LeaderID: r.LeaderId})
+	return &api.TimeoutNowResponse{Term: rep.Term}, nil
 }

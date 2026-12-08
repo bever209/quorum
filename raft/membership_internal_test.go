@@ -22,6 +22,9 @@ func (deadTransport) AppendEntries(context.Context, string, *AppendEntriesArgs) 
 func (deadTransport) InstallSnapshot(context.Context, string, *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
 	return nil, errDead
 }
+func (deadTransport) TimeoutNow(context.Context, string, *TimeoutNowArgs) (*TimeoutNowReply, error) {
+	return nil, errDead
+}
 
 func isolatedNode(t *testing.T, storage Storage) *Node {
 	t.Helper()

@@ -70,8 +70,21 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
+	// A leader hands over to another voter before it exits, so a planned
+	// restart costs a transfer (tens of ms) instead of an election timeout.
+	// A second signal skips the handoff.
 	log.Printf("quorumd %s: shutting down", *id)
-	s.Stop()
+	done := make(chan struct{})
+	go func() {
+		s.Stop(server.Graceful(2 * *et))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-sig:
+		log.Printf("quorumd %s: second signal, stopping now", *id)
+		s.Stop()
+	}
 }
 
 func envOr(k, def string) string {

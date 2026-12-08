@@ -5,6 +5,7 @@ package raft
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -89,6 +90,9 @@ type RequestVoteArgs struct {
 	LastLogIndex uint64
 	LastLogTerm  uint64
 	PreVote      bool
+	// Transfer is set when a leadership transfer started this election
+	// (TimeoutNow). It lets voters ignore leader stickiness, nothing else.
+	Transfer bool
 }
 
 type RequestVoteReply struct {
@@ -119,6 +123,17 @@ type AppendEntriesReply struct {
 	ReadCtx       uint64
 }
 
+// TimeoutNowArgs is sent by a leader to the target of a leadership transfer
+// once the target's log matches its own (dissertation 3.10).
+type TimeoutNowArgs struct {
+	Term     uint64
+	LeaderID string
+}
+
+type TimeoutNowReply struct {
+	Term uint64
+}
+
 type InstallSnapshotArgs struct {
 	Term     uint64
 	LeaderID string
@@ -147,13 +162,36 @@ type Status struct {
 	ConfigPending bool              `json:"config_pending"`
 	MatchIndex    map[string]uint64 `json:"match_index,omitempty"`
 	Elections     uint64            `json:"elections_started"`
-	LeaderChanges uint64            `json:"leader_changes"`
+	// TransferTarget is set on a leader while it hands leadership over.
+	TransferTarget string `json:"transfer_target,omitempty"`
+	// TransferElections counts elections this node started because a
+	// leader sent it TimeoutNow.
+	TransferElections uint64 `json:"transfer_elections"`
+	LeaderChanges     uint64 `json:"leader_changes"`
 }
 
 var (
 	ErrNotLeader = errors.New("raft: not the leader")
 	ErrStopped   = errors.New("raft: node stopped")
 	ErrTimeout   = errors.New("raft: timed out")
+	// ErrTransferring is returned by Propose and by configuration changes
+	// while the leader hands leadership to another server. It wraps
+	// ErrNotLeader, so callers that retry on ErrNotLeader retry on it too.
+	ErrTransferring = fmt.Errorf("raft: leadership transfer in progress: %w", ErrNotLeader)
+	// ErrTransferTimeout: the target did not take over within one election
+	// timeout. The old leader has resumed normal operation.
+	ErrTransferTimeout = errors.New("raft: leadership transfer timed out")
+	// ErrNotVoter: only a voter of the current configuration can be the
+	// target of a leadership transfer.
+	ErrNotVoter = errors.New("raft: transfer target is not a voter")
+	// ErrNoTarget: there is no other voter to transfer leadership to.
+	ErrNoTarget = errors.New("raft: no other voter to transfer leadership to")
+	// ErrTransferAborted: the leader lost leadership during the transfer
+	// without seeing a newer term (for example check-quorum stepped it
+	// down), so the outcome is unknown.
+	ErrTransferAborted = errors.New("raft: leadership transfer aborted")
+	// ErrTransferBusy: a transfer to a different target is in progress.
+	ErrTransferBusy = errors.New("raft: another leadership transfer is in progress")
 )
 
 // Config configures a Node.

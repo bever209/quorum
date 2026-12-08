@@ -20,6 +20,7 @@ type Handler interface {
 	HandleRequestVote(*raft.RequestVoteArgs) *raft.RequestVoteReply
 	HandleAppendEntries(*raft.AppendEntriesArgs) *raft.AppendEntriesReply
 	HandleInstallSnapshot(*raft.InstallSnapshotArgs) *raft.InstallSnapshotReply
+	HandleTimeoutNow(*raft.TimeoutNowArgs) *raft.TimeoutNowReply
 }
 
 type Network struct {
@@ -188,6 +189,20 @@ func (t *transport) InstallSnapshot(ctx context.Context, to string, args *raft.I
 	a.Snapshot.Data = append([]byte(nil), args.Snapshot.Data...)
 	a.Snapshot.Config = args.Snapshot.Config.Clone()
 	r := h.HandleInstallSnapshot(&a)
+	if t.net.replyLost(t.from, to) {
+		return nil, ErrUnreachable
+	}
+	out := *r
+	return &out, nil
+}
+
+func (t *transport) TimeoutNow(ctx context.Context, to string, args *raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
+	h, err := t.net.route(ctx, t.from, to)
+	if err != nil {
+		return nil, err
+	}
+	a := *args
+	r := h.HandleTimeoutNow(&a)
 	if t.net.replyLost(t.from, to) {
 		return nil, ErrUnreachable
 	}

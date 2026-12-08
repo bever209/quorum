@@ -222,6 +222,9 @@ func (n *Node) proposeConf(m Membership) (uint64, uint64, error) {
 	if n.role != Leader {
 		return 0, 0, ErrNotLeader
 	}
+	if n.transfer != nil {
+		return 0, 0, ErrTransferring
+	}
 	if t, _ := n.termAt(n.commitIndex); t != n.term {
 		return 0, 0, ErrNoTermCommit
 	}
@@ -372,8 +375,11 @@ func (n *Node) AddLearner(ctx context.Context, id, addr string) error {
 
 // RemoveServer removes a voter or learner. The leader may remove itself: it
 // keeps leading (without counting itself toward majorities) until the entry
-// commits, then steps down. Removing a non-member is a no-op. Must be called
-// on the leader.
+// commits, then transfers leadership to a voter of the new configuration
+// (see transfer.go) and steps down. In that case RemoveServer returns once
+// this node is no longer the leader, which takes at most about one
+// election timeout. Removing a non-member is a no-op. Must be called on the
+// leader.
 func (n *Node) RemoveServer(ctx context.Context, id string) error {
 	n.mu.Lock()
 	if !n.conf.IsMember(id) {
@@ -393,7 +399,23 @@ func (n *Node) RemoveServer(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return n.waitCommitted(ctx, idx, term)
+	if err := n.waitCommitted(ctx, idx, term); err != nil || id != n.id {
+		return err
+	}
+	// We removed ourselves: wait for the handoff (or the step-down after a
+	// failed one) so the caller sees a cluster that has moved on.
+	for {
+		if _, leader := n.State(); !leader {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ErrTimeout
+		case <-n.stopCh:
+			return ErrStopped
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 // Membership returns the node's current configuration (the latest in its

@@ -8,6 +8,7 @@
 //	quorumctl --peers ... members
 //	quorumctl --peers ... add n4 127.0.0.1:7004   # learner, then voter once caught up
 //	quorumctl --peers ... remove n4
+//	quorumctl --peers ... transfer [n2]          # hand leadership over (default: most caught-up voter)
 package main
 
 import (
@@ -37,7 +38,7 @@ func main() {
 	}
 	args := flag.Args()
 	if len(addrs) == 0 || len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: quorumctl --peers id=addr,... get|put|del|cas|status|members|add|remove [args]")
+		fmt.Fprintln(os.Stderr, "usage: quorumctl --peers id=addr,... get|put|del|cas|status|members|add|remove|transfer [args]")
 		os.Exit(2)
 	}
 	c, err := client.New(addrs)
@@ -136,6 +137,16 @@ func main() {
 			fail(err)
 		}
 		fmt.Println("OK")
+	case "transfer":
+		target := ""
+		if len(args) > 1 {
+			target = args[1]
+		}
+		to, err := c.TransferLeadership(ctx, target)
+		if err != nil {
+			fail(err)
+		}
+		fmt.Printf("OK: leadership handed to %s\n", to)
 	default:
 		fmt.Fprintln(os.Stderr, "unknown command", args[0])
 		os.Exit(2)

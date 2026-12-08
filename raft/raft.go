@@ -15,6 +15,7 @@ type Transport interface {
 	RequestVote(ctx context.Context, to string, args *RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(ctx context.Context, to string, args *AppendEntriesArgs) (*AppendEntriesReply, error)
 	InstallSnapshot(ctx context.Context, to string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
+	TimeoutNow(ctx context.Context, to string, args *TimeoutNowArgs) (*TimeoutNowReply, error)
 }
 
 // Node is a single Raft server.
@@ -76,12 +77,17 @@ type Node struct {
 
 	readSeq uint64
 
+	// transfer is non-nil on a leader that is handing leadership over
+	// (transfer.go). While it is set the leader accepts no new proposals.
+	transfer *transfer
+
 	// counters (atomic) for metrics
 	elections     atomic.Uint64
 	leaderChanges atomic.Uint64
 	proposals     atomic.Uint64
 	appendsSent   atomic.Uint64
 	snapshotsSent atomic.Uint64
+	transferVotes atomic.Uint64 // elections started by TimeoutNow
 }
 
 // NewNode loads persisted state and starts the node's background loops.
@@ -199,6 +205,15 @@ func (n *Node) resetElectionTimer() {
 }
 
 func (n *Node) becomeFollower(term uint64, leader string) {
+	if n.transfer != nil {
+		// Leaving the leader role ends any transfer. A newer term means
+		// some server (normally the target) took over.
+		var err error
+		if term <= n.term {
+			err = ErrTransferAborted
+		}
+		n.finishTransfer(err)
+	}
 	if term > n.term {
 		n.term = term
 		n.votedFor = ""
@@ -242,6 +257,7 @@ func (n *Node) ticker() {
 			}
 		} else if n.role == Leader {
 			n.checkQuorum()
+			n.checkTransferDeadline()
 		}
 		n.mu.Unlock()
 	}
@@ -253,7 +269,7 @@ func (n *Node) ticker() {
 func (n *Node) startPreVote() {
 	n.resetElectionTimer()
 	if len(n.voterPeers) == 0 {
-		n.startElection()
+		n.startElection(false)
 		return
 	}
 	n.role = PreCandidate
@@ -281,14 +297,17 @@ func (n *Node) startPreVote() {
 			if reply.VoteGranted {
 				granted[p] = true
 				if n.countVotes(granted) >= n.quorum() {
-					n.startElection()
+					n.startElection(false)
 				}
 			}
 		}(p)
 	}
 }
 
-func (n *Node) startElection() {
+// startElection runs a real election in a new term. transfer is true when
+// a leader asked for it with TimeoutNow; it skips pre-vote and marks the
+// RequestVote so voters do not apply leader stickiness.
+func (n *Node) startElection(transfer bool) {
 	n.role = Candidate
 	n.term++
 	n.votedFor = n.id
@@ -301,7 +320,7 @@ func (n *Node) startElection() {
 		n.becomeLeader()
 		return
 	}
-	args := &RequestVoteArgs{Term: n.term, CandidateID: n.id, LastLogIndex: n.lastIndex(), LastLogTerm: n.lastTerm()}
+	args := &RequestVoteArgs{Term: n.term, CandidateID: n.id, LastLogIndex: n.lastIndex(), LastLogTerm: n.lastTerm(), Transfer: transfer}
 	term := n.term
 	granted := map[string]bool{n.id: true}
 	for _, p := range n.voterPeers {
@@ -400,11 +419,22 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	if args.Term < n.term {
 		return &RequestVoteReply{Term: n.term}
 	}
+	// Leader stickiness (dissertation 4.2.3): a server that believes a
+	// leader is alive ignores a vote request for a newer term, without
+	// adopting that term. This stops a server that skipped or slipped past
+	// pre-vote (or a removed server) from deposing a healthy leader. A
+	// transfer's election is the one legitimate reason to disrupt a live
+	// leader, so it bypasses this check. It does not bypass anything below:
+	// the term, votedFor and log up-to-date rules still apply.
+	if args.Term > n.term && !args.Transfer && n.leaderAlive() {
+		return &RequestVoteReply{Term: n.term}
+	}
 	// The new term and the vote are written with one SetHardState instead
 	// of two (each one is a file fsync plus a directory fsync). Both are on
 	// disk before the reply leaves, which is all Raft needs.
 	dirty := false
 	if args.Term > n.term {
+		n.finishTransfer(nil) // a newer term started: leadership has moved on
 		n.term = args.Term
 		n.votedFor = ""
 		dirty = true
@@ -532,6 +562,9 @@ func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	if n.role != Leader {
 		return 0, 0, ErrNotLeader
 	}
+	if n.transfer != nil {
+		return 0, 0, ErrTransferring
+	}
 	idx := n.appendLocal(Entry{Type: EntryCommand, Data: data})
 	n.proposals.Add(1)
 	n.signalReplicators()
@@ -622,6 +655,7 @@ func (n *Node) replicateOnce(peer string) bool {
 			n.nextIndex[peer] = match + 1
 		}
 		n.maybeAdvanceCommit()
+		n.maybeSendTimeoutNow(peer)
 		return n.nextIndex[peer] <= n.lastIndex()
 	}
 	// Fast backtracking.
@@ -668,6 +702,7 @@ func (n *Node) sendSnapshot(peer string, term uint64, snap Snapshot) bool {
 	}
 	n.nextIndex[peer] = snap.LastIndex + 1
 	n.maybeAdvanceCommit()
+	n.maybeSendTimeoutNow(peer)
 	return n.nextIndex[peer] <= n.lastIndex()
 }
 
@@ -698,12 +733,16 @@ func (n *Node) maybeAdvanceCommit() {
 			n.signalReplicators()
 		}
 	}
-	// A leader that removed itself leads until that entry commits, then
-	// steps down (dissertation 4.2.2). Being outside the configuration, it
-	// will not campaign again.
-	if n.role == Leader && !n.selfVoter && n.commitIndex >= n.confIndex {
-		n.cfg.Logf("%s: removed from configuration, stepping down", n.id)
-		n.becomeFollower(n.term, "")
+	// A leader that removed itself leads until that entry commits
+	// (dissertation 4.2.2). Then it hands leadership to a voter of the new
+	// configuration instead of leaving the cluster to wait out an election
+	// timeout. If no transfer can start, it just steps down. Being outside
+	// the configuration, it will not campaign again.
+	if n.role == Leader && !n.selfVoter && n.commitIndex >= n.confIndex && n.transfer == nil {
+		if _, err := n.beginTransfer("", true); err != nil {
+			n.cfg.Logf("%s: removed from configuration, stepping down (%v)", n.id, err)
+			n.becomeFollower(n.term, "")
+		}
 	}
 }
 
@@ -1055,6 +1094,10 @@ func (n *Node) Status() Status {
 		Learners:      append([]string(nil), n.conf.Learners...),
 		ConfigIndex:   n.confIndex, ConfigPending: n.confIndex > n.commitIndex,
 		Elections: n.elections.Load(), LeaderChanges: n.leaderChanges.Load(),
+		TransferElections: n.transferVotes.Load(),
+	}
+	if n.transfer != nil {
+		s.TransferTarget = n.transfer.target
 	}
 	s.Peers = append(append([]string(nil), s.Voters...), s.Learners...)
 	if n.role == Leader {

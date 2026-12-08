@@ -3,6 +3,7 @@
 //
 //	go run ./cmd/bench -nodes 3 -clients 64 -duration 10s -reads 0.5
 //	go run ./cmd/bench -failover 10
+//	go run ./cmd/bench -handoff transfer -rounds 50   # or kill, remove
 package main
 
 import (
@@ -304,6 +305,160 @@ func failover(rounds, nodes int) []float64 {
 	return out
 }
 
+// leaderExcept returns once a live node other than old is leader.
+func (c *cluster) leaderExcept(old string) string {
+	for {
+		c.mu.Lock()
+		for id, s := range c.srvs {
+			if id == old {
+				continue
+			}
+			if _, ok := s.Node.State(); ok {
+				c.mu.Unlock()
+				return id
+			}
+		}
+		c.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+}
+
+type handoffRound struct {
+	GapMs    float64 `json:"gap_ms"`    // longest gap between write completions
+	LeaderMs float64 `json:"leader_ms"` // action to a new leader elected
+}
+
+// handoff measures client-visible unavailability when leadership moves:
+//
+//	kill     the leader is stopped abruptly (no handoff), as in -failover
+//	transfer the leader hands over with TransferLeadership (graceful stop)
+//	remove   the leader removes itself from the configuration
+//
+// One client writes back to back the whole time. The unavailability of a
+// round is the longest gap between two consecutive successful writes,
+// counting from the last write before the action. In normal operation that
+// gap is one write latency, which is reported as the baseline.
+func handoff(mode string, rounds, nodes int) (out []handoffRound, baseline []float64) {
+	c := newCluster(nodes, false)
+	defer c.close()
+	admin, err := client.New(c.peers)
+	if err != nil {
+		panic(err)
+	}
+	defer admin.Close()
+	for r := 0; r < rounds; r++ {
+		l := c.leader()
+		c.waitCaughtUp(l)
+		cl, err := client.New(c.peers)
+		if err != nil {
+			panic(err)
+		}
+		cl.AttemptTimeout = 100 * time.Millisecond
+		var mu sync.Mutex
+		var done []time.Time
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := cl.Put(ctx, fmt.Sprintf("r%d-%d", r, i), "v")
+				cancel()
+				if err == nil {
+					mu.Lock()
+					done = append(done, time.Now())
+					mu.Unlock()
+				}
+			}
+		}()
+		time.Sleep(200 * time.Millisecond)
+
+		c.mu.Lock()
+		ls := c.srvs[l]
+		c.mu.Unlock()
+		t0 := time.Now()
+		switch mode {
+		case "kill":
+			c.mu.Lock()
+			delete(c.srvs, l)
+			c.mu.Unlock()
+			ls.Stop()
+		case "transfer":
+			go ls.Node.TransferLeadership(context.Background(), "")
+		case "remove":
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := ls.Node.RemoveServer(ctx, l); err != nil {
+					fmt.Fprintln(os.Stderr, "remove:", err)
+				}
+			}()
+		default:
+			panic("unknown -handoff mode " + mode)
+		}
+		c.leaderExcept(l)
+		elected := time.Now()
+		// Wait for a write acknowledged after the new leader took over.
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			mu.Lock()
+			ok := len(done) > 0 && done[len(done)-1].After(elected)
+			mu.Unlock()
+			if ok {
+				break
+			}
+			if time.Now().After(deadline) {
+				panic("no write succeeded after the handoff")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+		cl.Close()
+
+		var gap time.Duration
+		for i := 1; i < len(done); i++ {
+			d := done[i].Sub(done[i-1])
+			if done[i].After(t0) {
+				if d > gap {
+					gap = d
+				}
+			} else {
+				baseline = append(baseline, ms(d))
+			}
+		}
+		out = append(out, handoffRound{GapMs: ms(gap), LeaderMs: ms(elected.Sub(t0))})
+
+		switch mode {
+		case "kill":
+			c.start(l)
+		case "remove":
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if _, err := admin.AddServer(ctx, l, c.peers[l]); err != nil {
+				panic(fmt.Sprintf("re-adding %s: %v", l, err))
+			}
+			cancel()
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return out, baseline
+}
+
+func quantile(xs []float64, q float64) float64 {
+	s := append([]float64(nil), xs...)
+	sort.Float64s(s)
+	if len(s) == 0 {
+		return 0
+	}
+	return s[int(float64(len(s)-1)*q+0.5)]
+}
+
 func main() {
 	nodes := flag.Int("nodes", 3, "cluster size")
 	clients := flag.Int("clients", 32, "concurrent clients")
@@ -313,7 +468,27 @@ func main() {
 	noSync := flag.Bool("nosync", false, "skip fsync (not durable)")
 	fo := flag.Int("failover", 0, "measure leader failover this many times instead of load")
 	asJSON := flag.Bool("json", false, "print JSON")
+	ho := flag.String("handoff", "", "measure client-visible unavailability when leadership moves: kill, transfer or remove")
+	rounds := flag.Int("rounds", 50, "rounds for -handoff")
 	flag.Parse()
+
+	if *ho != "" {
+		rs, base := handoff(*ho, *rounds, *nodes)
+		var gaps, leaders []float64
+		for _, r := range rs {
+			gaps = append(gaps, r.GapMs)
+			leaders = append(leaders, r.LeaderMs)
+		}
+		out := map[string]any{"mode": *ho, "nodes": *nodes, "rounds": *rounds,
+			"election_timeout_ms": 300, "heartbeat_ms": 50,
+			"gap_ms": gaps, "leader_ms": leaders,
+			"gap_median_ms": quantile(gaps, .5), "gap_p95_ms": quantile(gaps, .95), "gap_max_ms": quantile(gaps, 1),
+			"leader_median_ms": quantile(leaders, .5), "leader_p95_ms": quantile(leaders, .95),
+			"baseline_gap_median_ms": quantile(base, .5), "baseline_gap_p95_ms": quantile(base, .95)}
+		b, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
 
 	if *fo > 0 {
 		times := failover(*fo, *nodes)

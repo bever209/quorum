@@ -25,7 +25,7 @@ A write goes: client → leader's `kv.Store.Write` → `raft.Propose` appends to
 
 ## Decisions worth explaining
 
-**Pre-vote and check-quorum.** Plain Raft lets a node that was partitioned away keep bumping its term, then force a healthy leader to step down when it rejoins. With pre-vote, a node first asks "would you vote for me?" without changing any terms, and only runs a real election if a majority says yes. Check-quorum is the other half: a leader that hasn't heard from a majority for two election timeouts steps down by itself, so a leader stuck on the minority side of a partition stops accepting work.
+**Pre-vote and check-quorum.** Plain Raft lets a node that was partitioned away keep bumping its term, then force a healthy leader to step down when it rejoins. With pre-vote, a node first asks "would you vote for me?" without changing any terms, and only runs a real election if a majority says yes. Check-quorum is the other half: a leader that hasn't heard from a majority for two election timeouts steps down by itself, so a leader stuck on the minority side of a partition stops accepting work. Real votes also have leader stickiness (dissertation 4.2.3): a server that heard from a leader within the minimum election timeout ignores a RequestVote for a newer term and does not adopt that term. Pre-vote already stops most disruptions; stickiness covers servers that skip pre-vote or slip past it, and it is the rule a leadership transfer has to get around (see below).
 
 **Reads go through ReadIndex, not the log.** Putting every read in the log would be correct but slow. Instead the leader records its commit index, confirms it is still the leader with one round of heartbeats, waits until that index is applied, then answers. This is why reads have a p50 of 5 to 9 ms while writes, which need an fsync on a majority, sit around 20 ms.
 
@@ -95,12 +95,12 @@ A server that will join is started with `--join`. It then has no config at all, 
 
 **Removing a server, including the leader.** The leader stops replicating to a removed server as soon as it appends the entry. That server never learns it was removed. It keeps timing out and asking for pre-votes, which the other servers refuse because they hear from a live leader. Even if it got past pre-vote during an election, it could not win: its log lacks the committed removal, and the overlap argument above means not enough servers would vote for it. Servers that do know they are outside the config, and learners, never start elections at all.
 
-A leader that removes itself keeps leading until the entry commits. During that time it does not count itself in any majority: not for commits, check-quorum or ReadIndex. Once the entry commits it steps down. It is outside the config, so it will not campaign again, and the remaining servers elect a new leader after one election timeout.
+A leader that removes itself keeps leading until the entry commits. During that time it does not count itself in any majority: not for commits, check-quorum or ReadIndex. Once the entry commits it transfers leadership to the most caught-up voter of the new config (next section) and then steps down. If the transfer fails within one election timeout it just steps down, and the remaining servers elect a leader the normal way. It is outside the config, so it will not campaign again.
 
 **Things I found while building it.**
 
 - The removed follower being "permanently confused" surprised me at first. The dissertation accepts this, and the test `TestRemoveFollower` checks that a removed node left running for many election timeouts does not change the leader's term and never runs a real election.
-- When the leader removes itself, it steps down right after the commit, before any follower hears about the new commit index. So the followers commit the entry only when the next leader commits its no-op. That costs one election timeout of unavailability. A leadership transfer (TimeoutNow) would avoid it; I did not implement that.
+- In the first version, a leader that removed itself stepped down right after the commit, before any follower heard about the new commit index. So the followers committed the entry only when the next leader committed its no-op, after an election timeout. Leadership transfer (next section) removed that wait.
 - The first version of `quorumd --listen` replaced this node's advertised address with its bind address in the peer map. With fixed membership that was harmless, but config entries now carry addresses, so in Docker other nodes would have tried to dial `0.0.0.0`. I found this by reading the code, not with a test, and fixed it by keeping the bind address separate.
 - The initial config is not a log entry; it comes from `--peers`. So every initial node must be started with the same `--peers`, and a node that joined must keep `--join` on restart. Otherwise, if it restarted before receiving any config entry, it would treat its `--peers` list as the cluster.
 
@@ -116,6 +116,75 @@ To check the tests can fail, I broke one rule at a time and ran the membership t
 | no current-term commit required | `TestConfigChangeRules` |
 | servers outside the config may campaign | `TestJoiningNodeDoesNotCampaign`, `TestAddServerCatchesUpAndBecomesVoter` |
 | no config rollback on truncation | `TestConfigRevertsOnTruncation`, `TestSnapshotRecordsConfig` |
+
+## Leadership transfer
+
+Without a handoff, a leader that shuts down or removes itself leaves the cluster waiting for an election timeout: about 430 ms on 3 nodes with the 300 ms setting (see the failover model below). Leadership transfer, from section 3.10 of the dissertation, cuts that to a few round trips. The code is in `raft/transfer.go`.
+
+**How it works.**
+
+1. `TransferLeadership(target)` on the leader records the transfer. An empty target means "the voter with the highest matchIndex that answered within the last election timeout". Only voters of the current config can be targets; a learner or stranger gets `ErrNotVoter`.
+2. While the transfer runs, the leader refuses new proposals and config changes with `ErrTransferring`. That error wraps `ErrNotLeader`, so the KV layer answers `not_leader` and every client retries. The redirect hint names the target, which is about to take over. Reads still work.
+3. The leader keeps replicating to the target. When the target's matchIndex reaches the leader's last index, the leader sends `TimeoutNow`.
+4. The target starts an election at once, in term t+1, without pre-vote. Its RequestVote carries `Transfer: true`.
+5. Voters ignore leader stickiness for a flagged request. Nothing else changes: the term check, one vote per term, and the log up-to-date check all apply.
+6. The old leader steps down when it sees term t+1 (the TimeoutNow reply or the RequestVote). If none of this happens within one election timeout, it aborts, and with the same term it accepts proposals again.
+
+Uses: a leader that removes itself transfers after the removal commits; `server.Stop(server.Graceful(d))` and SIGTERM or SIGINT to `quorumd` transfer before shutting down (a second signal skips it); and `quorumctl transfer [id]` calls a new Admin RPC.
+
+**Why it is safe.** The transfer adds no new way to become leader. The target wins only through an ordinary election in a higher term, so the two facts the Raft safety proof rests on are untouched:
+
+- *One leader per term.* A voter grants at most one vote per term, and `votedFor` is on disk before the reply. The flag does not touch this rule.
+- *Leader Completeness.* A voter grants only to a candidate whose log is at least as up to date as its own, flag or not. So, exactly as in §5.4.3, a committed entry is stored on a majority, every winning majority overlaps it, and the server in the overlap refuses a candidate without that entry.
+
+The flag only lifts two liveness heuristics: pre-vote, which the target skips, and leader stickiness, which voters ignore for it. Neither is part of the safety proof. Raft in the original paper has neither and is safe. So skipping them can at worst cost availability (an unneeded election), never correctness.
+
+The catch-up step is for liveness, not safety. Proposals are stopped, so the leader's log ends with an entry of term t (at least its no-op) and does not grow. Every voter's log is either a prefix of it or ends in an older term. A target holding the leader's whole log is therefore at least as up to date as every voter and passes the election restriction everywhere. A target that lacks entries would be refused by the voters that have them, and could lose. That is what the mutation check below shows.
+
+If the transfer aborts and the old leader resumes in term t, a late election by the target is just a slow candidate. If the old leader commits a new entry in term t, that entry is on a majority, and the overlap argument above stops a target without it from winning. A stale `TimeoutNow` is ignored by its term, and a stale flagged RequestVote is refused by the term check. A delayed flagged request can still depose a healthy leader, which costs one election, nothing more.
+
+For a leader that removed itself, the target is a voter of the new config whose log holds the committed config entry, so it runs its election with the new voter set, as rule 2 of the membership rules requires.
+
+**Tests.** `raft/transfer_test.go` on the in-memory network (150 ms election timeout, so an ordinary election cannot finish within 150 ms of the last heartbeat):
+
+- `TestTransferToFollower`: a 5-node leader hands over to a named follower; it leads within 150 ms and started exactly one TimeoutNow election.
+- `TestTransferAutoTarget`: with no target, the leader never picks a partitioned voter or a learner, and naming a learner or a stranger is refused.
+- `TestTransferWaitsForCatchUp`: the target is 1,500 entries (three batches) behind; it still wins and holds every entry.
+- `TestTransferTimesOut`: with the target partitioned, proposals and config changes get `ErrTransferring`; after one election timeout the leader aborts, keeps its term and commits again.
+- `TestRemoveLeaderTransfers`: a leader that removes itself is replaced within 150 ms, by a TimeoutNow election.
+- `TestStickinessStillBlocksDisruption`: a removed server forced to run real elections (skipping pre-vote) does not change any voter's term or depose the leader. `TestPreVotePreventsDisruption` still passes.
+- `TestTransferFlagOnlyBypassesStickiness`: on a follower that just heard from the leader, an unflagged newer-term vote is ignored, a flagged one from a shorter log is refused, and a flagged one from an up-to-date log is granted.
+
+Over real gRPC and disk (`e2e/transfer_test.go`): four transfers through the Admin RPC while four clients write (every write acknowledged and readable afterwards); a write sent while a transfer to a stopped node is running is refused, retried by the client, and succeeds on the same leader after the abort; and `Stop(Graceful)` on the leader produces a TimeoutNow election. The chaos membership scenario now also transfers leadership at random (named or automatic target) between its adds and removes, under partitions, crashes and in one variant 10% loss, and every history still goes through the linearizability checker.
+
+**Mutation check.** I broke one piece at a time and ran the transfer tests:
+
+| change | tests that failed |
+|---|---|
+| send TimeoutNow without waiting for catch-up | `TestTransferWaitsForCatchUp` |
+| the flag also bypasses the log up-to-date check | `TestTransferFlagOnlyBypassesStickiness` |
+| no leader stickiness on real votes | `TestStickinessStillBlocksDisruption`, `TestTransferFlagOnlyBypassesStickiness` |
+| voters ignore the transfer flag | `TestTransferToFollower`, `TestRemoveLeaderTransfers`, `TestTransferFlagOnlyBypassesStickiness` (and `TestTransferAutoTarget` in one of two runs) |
+| a transfer never times out | `TestTransferTimesOut` |
+
+With the flag ignored, a 3-node transfer still worked: the old leader adopts term t+1 from the TimeoutNow reply, then grants the vote at an equal term, where stickiness does not apply, and two votes are a majority of three. That is why `TestTransferToFollower` uses 5 nodes.
+
+**Measured.** `go run ./cmd/bench -handoff kill|transfer|remove -rounds 60 -nodes 3|5`, real servers over loopback gRPC with fsync, 300 ms election timeout. One client writes back to back the whole time. A round's unavailability is the longest gap between two consecutive acknowledged writes, counting from the last write before the action. With no fault that gap is one write latency (median 12 to 13 ms here). "New leader" is the time from the action to another node being leader. "Remove, before" is the same benchmark built against the previous commit. 60 rounds each; raw data in `docs/bench/handoff_*.json`.
+
+| nodes | action | unavailability median / p95 | new leader median / p95 |
+|---|---|---|---|
+| 3 | kill the leader | 452 / 629 ms | 431 / 576 ms |
+| 3 | graceful handoff (transfer) | 61 / 70 ms | 43 / 55 ms |
+| 3 | leader removes itself, before | 503 / 647 ms | 470 / 631 ms |
+| 3 | leader removes itself, now | 46 / 50 ms | 61 / 71 ms |
+| 5 | kill the leader | 438 / 578 ms | 402 / 534 ms |
+| 5 | graceful handoff (transfer) | 73 / 83 ms | 52 / 66 ms |
+| 5 | leader removes itself, before | 439 / 602 ms | 426 / 588 ms |
+| 5 | leader removes itself, now | 65 / 76 ms | 80 / 93 ms |
+
+So a planned handoff costs about 50 to 75 ms of client-visible unavailability instead of 440 to 500 ms, roughly 7 to 10 times less. It is not zero. The new leader needs two disk writes before it wins (its new term, then each voter's vote, each a file plus a directory fsync) and one more round to commit, and the client spends 10 to 20 ms finding it, because it backs off (5 ms doubling) between sweeps. For removal, unavailability is lower than the new-leader time: the old leader still takes writes while the removal entry commits, so the write gap starts only when the transfer does. The kill numbers agree with the earlier failover runs (430 and 388 ms election medians with 100 rounds); this benchmark measures from the stop call, which is a few ms earlier.
+
+The transfer adds two checks to the write path (a nil check in `Propose`, and a cheap call after each successful append). Running the old and new code alternately on the 3-node, 50%-read load gave 4,252 and 4,386 ops/s (old) and 4,377 and 4,374 (new), so throughput did not change.
 
 ## Checking the numbers
 
@@ -207,6 +276,5 @@ The checker takes the full history (call time, return time, input, output) and s
 
 ## What I'd do next
 
-- Leadership transfer (TimeoutNow), so a leader that removes itself, or is about to be restarted, can hand over without an election timeout.
 - Leader leases for reads without a heartbeat round, at the cost of trusting clocks.
 - Run the chaos suite under a deterministic simulator so any failure can be replayed exactly.

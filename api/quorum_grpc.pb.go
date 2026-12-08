@@ -22,6 +22,7 @@ const (
 	Raft_RequestVote_FullMethodName     = "/quorum.Raft/RequestVote"
 	Raft_AppendEntries_FullMethodName   = "/quorum.Raft/AppendEntries"
 	Raft_InstallSnapshot_FullMethodName = "/quorum.Raft/InstallSnapshot"
+	Raft_TimeoutNow_FullMethodName      = "/quorum.Raft/TimeoutNow"
 )
 
 // RaftClient is the client API for Raft service.
@@ -33,6 +34,9 @@ type RaftClient interface {
 	RequestVote(ctx context.Context, in *RequestVoteRequest, opts ...grpc.CallOption) (*RequestVoteResponse, error)
 	AppendEntries(ctx context.Context, in *AppendEntriesRequest, opts ...grpc.CallOption) (*AppendEntriesResponse, error)
 	InstallSnapshot(ctx context.Context, in *InstallSnapshotRequest, opts ...grpc.CallOption) (*InstallSnapshotResponse, error)
+	// TimeoutNow asks the target of a leadership transfer to start an
+	// election immediately (Raft dissertation 3.10).
+	TimeoutNow(ctx context.Context, in *TimeoutNowRequest, opts ...grpc.CallOption) (*TimeoutNowResponse, error)
 }
 
 type raftClient struct {
@@ -73,6 +77,16 @@ func (c *raftClient) InstallSnapshot(ctx context.Context, in *InstallSnapshotReq
 	return out, nil
 }
 
+func (c *raftClient) TimeoutNow(ctx context.Context, in *TimeoutNowRequest, opts ...grpc.CallOption) (*TimeoutNowResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TimeoutNowResponse)
+	err := c.cc.Invoke(ctx, Raft_TimeoutNow_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RaftServer is the server API for Raft service.
 // All implementations must embed UnimplementedRaftServer
 // for forward compatibility.
@@ -82,6 +96,9 @@ type RaftServer interface {
 	RequestVote(context.Context, *RequestVoteRequest) (*RequestVoteResponse, error)
 	AppendEntries(context.Context, *AppendEntriesRequest) (*AppendEntriesResponse, error)
 	InstallSnapshot(context.Context, *InstallSnapshotRequest) (*InstallSnapshotResponse, error)
+	// TimeoutNow asks the target of a leadership transfer to start an
+	// election immediately (Raft dissertation 3.10).
+	TimeoutNow(context.Context, *TimeoutNowRequest) (*TimeoutNowResponse, error)
 	mustEmbedUnimplementedRaftServer()
 }
 
@@ -100,6 +117,9 @@ func (UnimplementedRaftServer) AppendEntries(context.Context, *AppendEntriesRequ
 }
 func (UnimplementedRaftServer) InstallSnapshot(context.Context, *InstallSnapshotRequest) (*InstallSnapshotResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method InstallSnapshot not implemented")
+}
+func (UnimplementedRaftServer) TimeoutNow(context.Context, *TimeoutNowRequest) (*TimeoutNowResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method TimeoutNow not implemented")
 }
 func (UnimplementedRaftServer) mustEmbedUnimplementedRaftServer() {}
 func (UnimplementedRaftServer) testEmbeddedByValue()              {}
@@ -176,6 +196,24 @@ func _Raft_InstallSnapshot_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Raft_TimeoutNow_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TimeoutNowRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftServer).TimeoutNow(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Raft_TimeoutNow_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftServer).TimeoutNow(ctx, req.(*TimeoutNowRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Raft_ServiceDesc is the grpc.ServiceDesc for Raft service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -194,6 +232,10 @@ var Raft_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "InstallSnapshot",
 			Handler:    _Raft_InstallSnapshot_Handler,
+		},
+		{
+			MethodName: "TimeoutNow",
+			Handler:    _Raft_TimeoutNow_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
@@ -459,9 +501,10 @@ var KV_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	Admin_AddServer_FullMethodName    = "/quorum.Admin/AddServer"
-	Admin_RemoveServer_FullMethodName = "/quorum.Admin/RemoveServer"
-	Admin_Members_FullMethodName      = "/quorum.Admin/Members"
+	Admin_AddServer_FullMethodName          = "/quorum.Admin/AddServer"
+	Admin_RemoveServer_FullMethodName       = "/quorum.Admin/RemoveServer"
+	Admin_Members_FullMethodName            = "/quorum.Admin/Members"
+	Admin_TransferLeadership_FullMethodName = "/quorum.Admin/TransferLeadership"
 )
 
 // AdminClient is the client API for Admin service.
@@ -476,6 +519,10 @@ type AdminClient interface {
 	AddServer(ctx context.Context, in *AddServerRequest, opts ...grpc.CallOption) (*MembershipResponse, error)
 	RemoveServer(ctx context.Context, in *RemoveServerRequest, opts ...grpc.CallOption) (*MembershipResponse, error)
 	Members(ctx context.Context, in *MembersRequest, opts ...grpc.CallOption) (*MembershipResponse, error)
+	// TransferLeadership hands leadership to the given voter, or to the most
+	// caught-up voter if id is empty. It returns once the leader has stepped
+	// down or the transfer timed out.
+	TransferLeadership(ctx context.Context, in *TransferRequest, opts ...grpc.CallOption) (*TransferResponse, error)
 }
 
 type adminClient struct {
@@ -516,6 +563,16 @@ func (c *adminClient) Members(ctx context.Context, in *MembersRequest, opts ...g
 	return out, nil
 }
 
+func (c *adminClient) TransferLeadership(ctx context.Context, in *TransferRequest, opts ...grpc.CallOption) (*TransferResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TransferResponse)
+	err := c.cc.Invoke(ctx, Admin_TransferLeadership_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AdminServer is the server API for Admin service.
 // All implementations must embed UnimplementedAdminServer
 // for forward compatibility.
@@ -528,6 +585,10 @@ type AdminServer interface {
 	AddServer(context.Context, *AddServerRequest) (*MembershipResponse, error)
 	RemoveServer(context.Context, *RemoveServerRequest) (*MembershipResponse, error)
 	Members(context.Context, *MembersRequest) (*MembershipResponse, error)
+	// TransferLeadership hands leadership to the given voter, or to the most
+	// caught-up voter if id is empty. It returns once the leader has stepped
+	// down or the transfer timed out.
+	TransferLeadership(context.Context, *TransferRequest) (*TransferResponse, error)
 	mustEmbedUnimplementedAdminServer()
 }
 
@@ -546,6 +607,9 @@ func (UnimplementedAdminServer) RemoveServer(context.Context, *RemoveServerReque
 }
 func (UnimplementedAdminServer) Members(context.Context, *MembersRequest) (*MembershipResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Members not implemented")
+}
+func (UnimplementedAdminServer) TransferLeadership(context.Context, *TransferRequest) (*TransferResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method TransferLeadership not implemented")
 }
 func (UnimplementedAdminServer) mustEmbedUnimplementedAdminServer() {}
 func (UnimplementedAdminServer) testEmbeddedByValue()               {}
@@ -622,6 +686,24 @@ func _Admin_Members_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Admin_TransferLeadership_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TransferRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServer).TransferLeadership(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Admin_TransferLeadership_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServer).TransferLeadership(ctx, req.(*TransferRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Admin_ServiceDesc is the grpc.ServiceDesc for Admin service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -640,6 +722,10 @@ var Admin_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Members",
 			Handler:    _Admin_Members_Handler,
+		},
+		{
+			MethodName: "TransferLeadership",
+			Handler:    _Admin_TransferLeadership_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

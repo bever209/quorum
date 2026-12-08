@@ -290,3 +290,30 @@ func (c *Client) Members(ctx context.Context) (*Membership, error) {
 		return a.Members(ctx, &api.MembersRequest{})
 	})
 }
+
+// TransferLeadership asks the leader to hand leadership to id, or to the
+// most caught-up voter if id is empty. It returns the node chosen. The call
+// returns once the old leader has stepped down, or with an error if the
+// transfer could not start or timed out (the old leader then keeps leading).
+func (c *Client) TransferLeadership(ctx context.Context, id string) (string, error) {
+	var out *api.TransferResponse
+	err := c.doWith(ctx, c.AttemptTimeout, func(ctx context.Context, node string) (string, error) {
+		r, err := c.admins[node].TransferLeadership(ctx, &api.TransferRequest{Id: id})
+		if err != nil {
+			return "", err
+		}
+		if r.NotLeader {
+			return notLeader(r.LeaderHint), nil
+		}
+		out = r
+		return "", nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if out.Error != "" {
+		return out.Target, &ErrAdmin{Msg: out.Error}
+	}
+	c.setLeader(out.Target)
+	return out.Target, nil
+}

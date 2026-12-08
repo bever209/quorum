@@ -207,7 +207,15 @@ func (s *Store) execute(cmd Command, index uint64) Result {
 	return res
 }
 
-func (s *Store) notLeader() error { return &NotLeaderError{Leader: s.node.Leader()} }
+// notLeader builds the redirect. During a leadership transfer the leader
+// still names itself as leader, so point clients at the transfer target,
+// which is about to take over.
+func (s *Store) notLeader() error {
+	if t := s.node.TransferTarget(); t != "" {
+		return &NotLeaderError{Leader: t}
+	}
+	return &NotLeaderError{Leader: s.node.Leader()}
+}
 
 // Write proposes cmd and waits until it is applied.
 func (s *Store) Write(ctx context.Context, cmd Command) (Result, error) {
