@@ -1,0 +1,1 @@
+{"nodes":3,"clients":32,"read_fraction":0,"duration_s":10.009359333,"fsync":true,"ops_per_sec":1479.4153658945274,"writes_per_sec":1479.4153658945274,"reads_per_sec":0,"write_p50_ms":20.381,"write_p99_ms":35.746,"read_p50_ms":0,"read_p99_ms":0,"errors":0}

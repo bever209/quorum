@@ -1,0 +1,76 @@
+# Five Quorum nodes, Prometheus, and the dashboard.
+#   docker compose up --build
+#   dashboard: http://localhost:5173    prometheus: http://localhost:9090
+#   docker compose kill n3              # kill a node and watch the election
+services:
+  n1:
+    build: .
+    image: quorum:dev
+    restart: unless-stopped
+    environment:
+      QUORUM_ID: n1
+      QUORUM_PEERS: n1=n1:7000,n2=n2:7000,n3=n3:7000,n4=n4:7000,n5=n5:7000
+      QUORUM_LISTEN: 0.0.0.0:7000
+      QUORUM_HTTP: 0.0.0.0:8000
+      QUORUM_DATA: /data
+    ports: ["8001:8000"]
+    volumes: ["n1:/data"]
+  n2:
+    build: .
+    image: quorum:dev
+    restart: unless-stopped
+    environment:
+      QUORUM_ID: n2
+      QUORUM_PEERS: n1=n1:7000,n2=n2:7000,n3=n3:7000,n4=n4:7000,n5=n5:7000
+      QUORUM_LISTEN: 0.0.0.0:7000
+      QUORUM_HTTP: 0.0.0.0:8000
+      QUORUM_DATA: /data
+    ports: ["8002:8000"]
+    volumes: ["n2:/data"]
+  n3:
+    build: .
+    image: quorum:dev
+    restart: unless-stopped
+    environment:
+      QUORUM_ID: n3
+      QUORUM_PEERS: n1=n1:7000,n2=n2:7000,n3=n3:7000,n4=n4:7000,n5=n5:7000
+      QUORUM_LISTEN: 0.0.0.0:7000
+      QUORUM_HTTP: 0.0.0.0:8000
+      QUORUM_DATA: /data
+    ports: ["8003:8000"]
+    volumes: ["n3:/data"]
+  n4:
+    build: .
+    image: quorum:dev
+    restart: unless-stopped
+    environment:
+      QUORUM_ID: n4
+      QUORUM_PEERS: n1=n1:7000,n2=n2:7000,n3=n3:7000,n4=n4:7000,n5=n5:7000
+      QUORUM_LISTEN: 0.0.0.0:7000
+      QUORUM_HTTP: 0.0.0.0:8000
+      QUORUM_DATA: /data
+    ports: ["8004:8000"]
+    volumes: ["n4:/data"]
+  n5:
+    build: .
+    image: quorum:dev
+    restart: unless-stopped
+    environment:
+      QUORUM_ID: n5
+      QUORUM_PEERS: n1=n1:7000,n2=n2:7000,n3=n3:7000,n4=n4:7000,n5=n5:7000
+      QUORUM_LISTEN: 0.0.0.0:7000
+      QUORUM_HTTP: 0.0.0.0:8000
+      QUORUM_DATA: /data
+    ports: ["8005:8000"]
+    volumes: ["n5:/data"]
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes: ["./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+  dashboard:
+    image: node:22-alpine
+    working_dir: /app
+    volumes: ["./dashboard:/app"]
+    command: sh -c "npm ci && npm run build && npx vite preview --host 0.0.0.0 --port 5173"
+    ports: ["5173:5173"]
+volumes: { n1: {}, n2: {}, n3: {}, n4: {}, n5: {} }
