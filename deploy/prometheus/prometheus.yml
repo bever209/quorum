@@ -1,0 +1,5 @@
+global: { scrape_interval: 2s }
+scrape_configs:
+  - job_name: quorum
+    static_configs:
+      - targets: [n1:8000, n2:8000, n3:8000, n4:8000, n5:8000]

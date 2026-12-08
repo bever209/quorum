@@ -1,0 +1,8 @@
+bin/
+data/
+logs/
+dashboard/node_modules/
+dashboard/dist/
+*.test
+.DS_Store
+*.tsbuildinfo

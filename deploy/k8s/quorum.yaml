@@ -1,0 +1,66 @@
+# Three-node Quorum cluster as a StatefulSet. Each pod gets a stable DNS name
+# (quorum-0.quorum, ...) and its own PersistentVolume for the WAL.
+#   kubectl apply -f deploy/k8s/quorum.yaml
+apiVersion: v1
+kind: Service
+metadata: { name: quorum, labels: { app: quorum } }
+spec:
+  clusterIP: None            # headless: per-pod DNS for Raft peers
+  publishNotReadyAddresses: true
+  selector: { app: quorum }
+  ports:
+    - { name: raft, port: 7000 }
+    - { name: http, port: 8000 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: quorum-http }
+spec:
+  selector: { app: quorum }
+  ports: [{ name: http, port: 8000 }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: quorum }
+spec:
+  maxUnavailable: 1          # never voluntarily take away the majority
+  selector: { matchLabels: { app: quorum } }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: quorum }
+spec:
+  serviceName: quorum
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector: { matchLabels: { app: quorum } }
+  template:
+    metadata:
+      labels: { app: quorum }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8000" }
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: quorumd
+          image: ghcr.io/bever209/quorum:latest
+          env:
+            - name: QUORUM_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - { name: QUORUM_PEERS, value: "quorum-0=quorum-0.quorum:7000,quorum-1=quorum-1.quorum:7000,quorum-2=quorum-2.quorum:7000" }
+            - { name: QUORUM_LISTEN, value: "0.0.0.0:7000" }
+            - { name: QUORUM_HTTP, value: "0.0.0.0:8000" }
+            - { name: QUORUM_DATA, value: /data }
+          ports:
+            - { name: raft, containerPort: 7000 }
+            - { name: http, containerPort: 8000 }
+          readinessProbe:
+            httpGet: { path: /status, port: http }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 1Gi } }
