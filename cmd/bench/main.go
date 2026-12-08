@@ -76,17 +76,57 @@ func (c *cluster) leader() string {
 
 var electionMs []float64
 
-// leaderAmong polls until a live node is leader (srvs is only mutated by the
-// failover loop between rounds).
+// leaderAmong returns once a live node is leader. Each node is polled by
+// its own goroutine: State takes the node's mutex, which a voter holds while
+// it fsyncs its vote, so polling the nodes one after another let a busy
+// voter delay noticing the new leader by up to one fsync per node.
 func (c *cluster) leaderAmong() {
-	for {
-		for _, s := range c.snapshotSrvs() {
-			if _, ok := s.Node.State(); ok {
-				return
+	srvs := c.snapshotSrvs()
+	done := make(chan struct{})
+	var once sync.Once
+	for _, s := range srvs {
+		go func(s *server.Server) {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if _, ok := s.Node.State(); ok {
+					once.Do(func() { close(done) })
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}(s)
+	}
+	<-done
+}
+
+// waitCaughtUp blocks until every node follows leader l and holds the same
+// last log index and commit index. The failover model assumes every
+// survivor is an eligible candidate; a node restarted in the previous round
+// that has not caught up yet could not win an election.
+func (c *cluster) waitCaughtUp(l string) {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		ls := c.srvs[l].Node.Status()
+		ok := true
+		for _, s := range c.srvs {
+			st := s.Node.Status()
+			if st.Leader != l || st.LastLogIndex != ls.LastLogIndex || st.CommitIndex != ls.CommitIndex {
+				ok = false
+				break
 			}
 		}
-		time.Sleep(2 * time.Millisecond)
+		c.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	panic("cluster did not catch up within 10s")
 }
 
 func (c *cluster) snapshotSrvs() []*server.Server {
@@ -133,10 +173,30 @@ type result struct {
 	WriteP99ms   float64 `json:"write_p99_ms"`
 	ReadP50ms    float64 `json:"read_p50_ms"`
 	ReadP99ms    float64 `json:"read_p99_ms"`
-	Errors       int64   `json:"errors"`
+	// Mean latency over all successful ops, for the Little's law check:
+	// with C closed-loop clients and no think time, ops/s = C / mean.
+	MeanMs      float64 `json:"mean_ms"`
+	WriteMeanMs float64 `json:"write_mean_ms"`
+	ReadMeanMs  float64 `json:"read_mean_ms"`
+	Errors      int64   `json:"errors"`
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func mean(ds ...[]time.Duration) float64 {
+	var sum time.Duration
+	n := 0
+	for _, d := range ds {
+		for _, x := range d {
+			sum += x
+		}
+		n += len(d)
+	}
+	if n == 0 {
+		return 0
+	}
+	return ms(sum) / float64(n)
+}
 
 func load(nodes, clients int, dur time.Duration, readFrac float64, valueSize int, noSync bool) result {
 	c := newCluster(nodes, noSync)
@@ -196,7 +256,8 @@ func load(nodes, clients int, dur time.Duration, readFrac float64, valueSize int
 	r := result{Nodes: nodes, Clients: clients, ReadFraction: readFrac, DurationSec: el, Fsync: !noSync,
 		WritesPerSec: float64(len(st.writes)) / el, ReadsPerSec: float64(len(st.reads)) / el,
 		WriteP50ms: ms(pct(st.writes, .5)), WriteP99ms: ms(pct(st.writes, .99)),
-		ReadP50ms: ms(pct(st.reads, .5)), ReadP99ms: ms(pct(st.reads, .99)), Errors: errs.Load()}
+		ReadP50ms: ms(pct(st.reads, .5)), ReadP99ms: ms(pct(st.reads, .99)), Errors: errs.Load(),
+		MeanMs: mean(st.writes, st.reads), WriteMeanMs: mean(st.writes), ReadMeanMs: mean(st.reads)}
 	r.OpsPerSec = r.WritesPerSec + r.ReadsPerSec
 	return r
 }
@@ -216,8 +277,13 @@ func failover(rounds, nodes int) []float64 {
 	electionMs = nil
 	for r := 0; r < rounds; r++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cl.Put(ctx, "warm", "x")
 		l := c.leader()
+		c.waitCaughtUp(l)
+		// A write right before the kill means every follower heard from
+		// the leader within about a millisecond of its death, so the
+		// heartbeat age at the kill is close to zero (see DESIGN.md).
+		cl.Put(ctx, "warm", "x")
+		l = c.leader()
 		c.mu.Lock()
 		dead := c.srvs[l]
 		delete(c.srvs, l)
@@ -259,8 +325,12 @@ func main() {
 		}
 		e := append([]float64(nil), electionMs...)
 		sort.Float64s(e)
+		esum := 0.0
+		for _, t := range e {
+			esum += t
+		}
 		out := map[string]any{"nodes": *nodes, "rounds": *fo, "failover_ms": times,
-			"election_ms": electionMs, "election_median_ms": e[len(e)/2],
+			"election_ms": electionMs, "election_median_ms": e[len(e)/2], "election_mean_ms": esum / float64(len(e)),
 			"median_ms": s[len(s)/2], "mean_ms": sum / float64(len(s)), "max_ms": s[len(s)-1]}
 		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(b))
@@ -275,4 +345,5 @@ func main() {
 	fmt.Printf("nodes=%d clients=%d reads=%.0f%% fsync=%v\n", r.Nodes, r.Clients, 100*r.ReadFraction, r.Fsync)
 	fmt.Printf("  throughput: %.0f ops/s (%.0f writes/s, %.0f reads/s), errors=%d\n", r.OpsPerSec, r.WritesPerSec, r.ReadsPerSec, r.Errors)
 	fmt.Printf("  write p50 %.2fms p99 %.2fms | read p50 %.2fms p99 %.2fms\n", r.WriteP50ms, r.WriteP99ms, r.ReadP50ms, r.ReadP99ms)
+	fmt.Printf("  mean %.2fms; Little's law: clients / mean = %.0f ops/s\n", r.MeanMs, float64(r.Clients)/(r.MeanMs/1000))
 }

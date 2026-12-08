@@ -400,16 +400,26 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	if args.Term < n.term {
 		return &RequestVoteReply{Term: n.term}
 	}
+	// The new term and the vote are written with one SetHardState instead
+	// of two (each one is a file fsync plus a directory fsync). Both are on
+	// disk before the reply leaves, which is all Raft needs.
+	dirty := false
 	if args.Term > n.term {
-		n.becomeFollower(args.Term, "")
+		n.term = args.Term
+		n.votedFor = ""
+		dirty = true
+		n.becomeFollower(n.term, "")
 	}
-	if (n.votedFor == "" || n.votedFor == args.CandidateID) && upToDate {
+	granted := (n.votedFor == "" || n.votedFor == args.CandidateID) && upToDate
+	if granted {
+		dirty = dirty || n.votedFor != args.CandidateID
 		n.votedFor = args.CandidateID
-		n.persistHardState()
 		n.resetElectionTimer()
-		return &RequestVoteReply{Term: n.term, VoteGranted: true}
 	}
-	return &RequestVoteReply{Term: n.term}
+	if dirty {
+		n.persistHardState()
+	}
+	return &RequestVoteReply{Term: n.term, VoteGranted: granted}
 }
 
 // ---------------------------------------------------------------------------

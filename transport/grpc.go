@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/bever209/quorum/api"
@@ -29,6 +31,23 @@ type peerConn struct {
 }
 
 var errNoAddr = errors.New("transport: no address for peer")
+
+// connectParams caps gRPC's reconnect backoff. The default (1 s base, x1.6,
+// up to 120 s) means that after a peer has been down for a while, the leader
+// may not try to reach it again for up to two minutes after it restarts. The
+// failover benchmark showed the short version of this: a node restarted
+// about 0.5 s after it was killed was still not receiving heartbeats a
+// second later, so it could not win the next election. Raft retries every
+// heartbeat anyway, so a short, capped backoff costs almost nothing.
+var connectParams = grpc.ConnectParams{
+	Backoff: backoff.Config{
+		BaseDelay:  50 * time.Millisecond,
+		Multiplier: 1.6,
+		Jitter:     0.2,
+		MaxDelay:   time.Second,
+	},
+	MinConnectTimeout: 2 * time.Second,
+}
 
 func NewGRPC(addrs map[string]string) *GRPC {
 	cp := map[string]string{}
@@ -86,6 +105,7 @@ func (g *GRPC) client(id string) (api.RaftClient, error) {
 	}
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(connectParams),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(256<<20), grpc.MaxCallSendMsgSize(256<<20)))
 	if err != nil {
 		return nil, err

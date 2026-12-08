@@ -21,16 +21,18 @@ Measured on an Apple M3 Pro laptop, real servers over loopback gRPC, fsync on, 6
 | 5 | 50% | 3,371 | 1,690 | 25.0 / 50.2 ms | 8.2 / 31.9 ms |
 | 5 | 90% | 5,100 | 511 | 24.1 / 43.9 ms | 8.6 / 31.1 ms |
 
-Zero errors in every run.
+Zero errors in every run. Repeated runs on this laptop vary by about 10%.
 
-**Leader failover** (`go run ./cmd/bench -failover 20`, 300 ms election timeout): the leader is killed under load and the clock stops when a client's next write succeeds.
+**Leader failover** (`go run ./cmd/bench -failover 100`, 300 ms election timeout): the leader is killed under load and the clock stops when a client's next write succeeds.
 
-| nodes | client-visible median | max | election median |
-|---|---|---|---|
-| 3 | 538 ms | 884 ms | 521 ms |
-| 5 | 512 ms | 641 ms | 475 ms |
+| nodes | client-visible median | max | election median | model prediction (election median) |
+|---|---|---|---|---|
+| 3 | 472 ms | 730 ms | 430 ms | 418 ms |
+| 5 | 434 ms | 950 ms | 388 ms | 387 ms |
 
-**Correctness:** about 620,000 client operations across the chaos scenarios (network partitions, crash and restart, 10% message loss, 25 ms random delay, all at once) were checked and every history was linearizable. A control test that deliberately reads from a random replica is caught by the checker every time, so the checker is not vacuously passing.
+The election times follow a first-principles model (the minimum of n-1 uniform timeouts, plus ticker delay and the fsyncs in the vote path) with a Kolmogorov-Smirnov p of 0.33 and 0.41. Fitting that model is how I found two avoidable delays: gRPC's reconnect backoff left a restarted node without heartbeats for over a second, and each voter fsynced its state twice. Fixing both cut the 3-node election median from 521 ms. Details are in [DESIGN.md](docs/DESIGN.md#checking-the-numbers). Load throughput matches Little's law (64 clients / mean latency) to within 0.7%.
+
+**Correctness:** about 620,000 client operations across the chaos scenarios (network partitions, crash and restart, 10% message loss, 25 ms random delay, all at once) were checked and every history was linearizable. A control test that deliberately reads from a random replica is caught by the checker every time, so the checker is not vacuously passing. The checker itself agrees with a brute-force checker written from the definition on 60,000 small random histories.
 
 ## What's in it
 
@@ -44,7 +46,7 @@ Zero errors in every run.
 | [`transport/`](transport), [`server/`](server) | gRPC transport, the server, an HTTP API, and **Prometheus** metrics at `/metrics` |
 | [`client/`](client) | Go client with leader discovery, redirects, retries and backoff |
 | [`memnet/`](memnet) | In-process network for tests: partitions, drops, delays, crashes |
-| [`linearizability/`](linearizability) | A Wing & Gong / Lowe style linearizability checker with memoization (2,000 ops checked in about 9 ms) |
+| [`linearizability/`](linearizability) | A Wing & Gong / Lowe style linearizability checker with memoization (2,000 ops checked in about 9 ms), tested against a brute-force checker |
 | [`chaos/`](chaos), [`e2e/`](e2e) | Fault-injection tests and end-to-end tests over real gRPC and disk |
 | [`dashboard/`](dashboard) | React + TypeScript (Vite, Vitest) live cluster view |
 | [`cmd/`](cmd) | `quorumd` server, `quorumctl` CLI, `bench` load and failover benchmark |
@@ -111,7 +113,7 @@ What the tests cover:
 
 ## Write-up
 
-The longer story, including the design decisions, the bugs the tests found, how group commit gave a 9.7x write speedup, and how membership changes work, is in [`docs/DESIGN.md`](docs/DESIGN.md).
+The longer story, including the design decisions, a safety proof for single-server membership changes, the failover model and the other numeric checks, the bugs the tests found, how group commit gave a 9.7x write speedup, and how membership changes work, is in [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## License
 
