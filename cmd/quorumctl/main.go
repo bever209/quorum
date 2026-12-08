@@ -5,6 +5,9 @@
 //	quorumctl --peers ... cas greeting hello world
 //	quorumctl --peers ... del greeting
 //	quorumctl --peers ... status
+//	quorumctl --peers ... members
+//	quorumctl --peers ... add n4 127.0.0.1:7004   # learner, then voter once caught up
+//	quorumctl --peers ... remove n4
 package main
 
 import (
@@ -22,8 +25,10 @@ import (
 
 func main() {
 	peers := flag.String("peers", os.Getenv("QUORUM_PEERS"), "comma-separated id=host:port")
-	timeout := flag.Duration("timeout", 5*time.Second, "overall timeout")
+	timeout := flag.Duration("timeout", 5*time.Second, "overall timeout (add defaults to 60s)")
 	flag.Parse()
+	timeoutSet := false
+	flag.Visit(func(f *flag.Flag) { timeoutSet = timeoutSet || f.Name == "timeout" })
 	addrs := map[string]string{}
 	for _, p := range strings.Split(*peers, ",") {
 		if id, addr, ok := strings.Cut(strings.TrimSpace(p), "="); ok {
@@ -32,7 +37,7 @@ func main() {
 	}
 	args := flag.Args()
 	if len(addrs) == 0 || len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: quorumctl --peers id=addr,... get|put|del|cas|status [args]")
+		fmt.Fprintln(os.Stderr, "usage: quorumctl --peers id=addr,... get|put|del|cas|status|members|add|remove [args]")
 		os.Exit(2)
 	}
 	c, err := client.New(addrs)
@@ -40,6 +45,9 @@ func main() {
 		fail(err)
 	}
 	defer c.Close()
+	if args[0] == "add" && !timeoutSet {
+		*timeout = 60 * time.Second // the new server has to catch up first
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
@@ -102,6 +110,32 @@ func main() {
 			json.Unmarshal([]byte(js), &st)
 			fmt.Printf("%-6s %-10s %6d %8d %8d %8d\n", id, st.Role, st.Term, st.CommitIndex, st.AppliedIndex, st.SnapshotIndex)
 		}
+	case "members":
+		m, err := c.Members(ctx)
+		if err != nil {
+			fail(err)
+		}
+		printMembers(m)
+	case "add":
+		need(args, 3)
+		m, err := c.AddServer(ctx, args[1], args[2])
+		if m != nil {
+			printMembers(m)
+		}
+		if err != nil {
+			fail(err)
+		}
+		fmt.Println("OK")
+	case "remove":
+		need(args, 2)
+		m, err := c.RemoveServer(ctx, args[1])
+		if m != nil {
+			printMembers(m)
+		}
+		if err != nil {
+			fail(err)
+		}
+		fmt.Println("OK")
 	default:
 		fmt.Fprintln(os.Stderr, "unknown command", args[0])
 		os.Exit(2)
@@ -118,4 +152,20 @@ func need(args []string, n int) {
 func fail(err error) {
 	fmt.Fprintln(os.Stderr, "error:", err)
 	os.Exit(1)
+}
+
+func printMembers(m *client.Membership) {
+	state := "committed"
+	if !m.Committed {
+		state = "pending"
+	}
+	fmt.Printf("config index %d (%s), leader %s\n", m.ConfigIndex, state, m.Leader)
+	fmt.Printf("%-6s %-8s %s\n", "NODE", "ROLE", "ADDRESS")
+	for _, x := range m.Members {
+		role := "voter"
+		if !x.Voter {
+			role = "learner"
+		}
+		fmt.Printf("%-6s %-8s %s\n", x.ID, role, x.Addr)
+	}
 }

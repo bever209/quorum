@@ -394,12 +394,14 @@ func (x *AppendEntriesResponse) GetReadCtx() uint64 {
 }
 
 type InstallSnapshotRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Term          uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
-	LeaderId      string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
-	LastIndex     uint64                 `protobuf:"varint,3,opt,name=last_index,json=lastIndex,proto3" json:"last_index,omitempty"`
-	LastTerm      uint64                 `protobuf:"varint,4,opt,name=last_term,json=lastTerm,proto3" json:"last_term,omitempty"`
-	Data          []byte                 `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Term      uint64                 `protobuf:"varint,1,opt,name=term,proto3" json:"term,omitempty"`
+	LeaderId  string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	LastIndex uint64                 `protobuf:"varint,3,opt,name=last_index,json=lastIndex,proto3" json:"last_index,omitempty"`
+	LastTerm  uint64                 `protobuf:"varint,4,opt,name=last_term,json=lastTerm,proto3" json:"last_term,omitempty"`
+	Data      []byte                 `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"`
+	// JSON raft.Membership: the configuration as of last_index.
+	Config        []byte `protobuf:"bytes,6,opt,name=config,proto3" json:"config,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -465,6 +467,13 @@ func (x *InstallSnapshotRequest) GetLastTerm() uint64 {
 func (x *InstallSnapshotRequest) GetData() []byte {
 	if x != nil {
 		return x.Data
+	}
+	return nil
+}
+
+func (x *InstallSnapshotRequest) GetConfig() []byte {
+	if x != nil {
+		return x.Config
 	}
 	return nil
 }
@@ -1033,6 +1042,291 @@ func (x *StatusResponse) GetJson() string {
 	return ""
 }
 
+type Member struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Addr          string                 `protobuf:"bytes,2,opt,name=addr,proto3" json:"addr,omitempty"`
+	Voter         bool                   `protobuf:"varint,3,opt,name=voter,proto3" json:"voter,omitempty"` // false: learner (receives the log, does not vote)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Member) Reset() {
+	*x = Member{}
+	mi := &file_api_quorum_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Member) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Member) ProtoMessage() {}
+
+func (x *Member) ProtoReflect() protoreflect.Message {
+	mi := &file_api_quorum_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Member.ProtoReflect.Descriptor instead.
+func (*Member) Descriptor() ([]byte, []int) {
+	return file_api_quorum_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *Member) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *Member) GetAddr() string {
+	if x != nil {
+		return x.Addr
+	}
+	return ""
+}
+
+func (x *Member) GetVoter() bool {
+	if x != nil {
+		return x.Voter
+	}
+	return false
+}
+
+type AddServerRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Addr          string                 `protobuf:"bytes,2,opt,name=addr,proto3" json:"addr,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddServerRequest) Reset() {
+	*x = AddServerRequest{}
+	mi := &file_api_quorum_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddServerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddServerRequest) ProtoMessage() {}
+
+func (x *AddServerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_quorum_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddServerRequest.ProtoReflect.Descriptor instead.
+func (*AddServerRequest) Descriptor() ([]byte, []int) {
+	return file_api_quorum_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *AddServerRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *AddServerRequest) GetAddr() string {
+	if x != nil {
+		return x.Addr
+	}
+	return ""
+}
+
+type RemoveServerRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveServerRequest) Reset() {
+	*x = RemoveServerRequest{}
+	mi := &file_api_quorum_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveServerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveServerRequest) ProtoMessage() {}
+
+func (x *RemoveServerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_quorum_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveServerRequest.ProtoReflect.Descriptor instead.
+func (*RemoveServerRequest) Descriptor() ([]byte, []int) {
+	return file_api_quorum_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *RemoveServerRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type MembersRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MembersRequest) Reset() {
+	*x = MembersRequest{}
+	mi := &file_api_quorum_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MembersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MembersRequest) ProtoMessage() {}
+
+func (x *MembersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_quorum_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MembersRequest.ProtoReflect.Descriptor instead.
+func (*MembersRequest) Descriptor() ([]byte, []int) {
+	return file_api_quorum_proto_rawDescGZIP(), []int{19}
+}
+
+type MembershipResponse struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Members     []*Member              `protobuf:"bytes,1,rep,name=members,proto3" json:"members,omitempty"`
+	LeaderId    string                 `protobuf:"bytes,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	ConfigIndex uint64                 `protobuf:"varint,3,opt,name=config_index,json=configIndex,proto3" json:"config_index,omitempty"`
+	Committed   bool                   `protobuf:"varint,4,opt,name=committed,proto3" json:"committed,omitempty"`
+	LeaderHint  string                 `protobuf:"bytes,5,opt,name=leader_hint,json=leaderHint,proto3" json:"leader_hint,omitempty"`
+	NotLeader   bool                   `protobuf:"varint,6,opt,name=not_leader,json=notLeader,proto3" json:"not_leader,omitempty"`
+	// Set when the leader refused or could not finish the change.
+	Error         string `protobuf:"bytes,7,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MembershipResponse) Reset() {
+	*x = MembershipResponse{}
+	mi := &file_api_quorum_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MembershipResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MembershipResponse) ProtoMessage() {}
+
+func (x *MembershipResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_quorum_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MembershipResponse.ProtoReflect.Descriptor instead.
+func (*MembershipResponse) Descriptor() ([]byte, []int) {
+	return file_api_quorum_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *MembershipResponse) GetMembers() []*Member {
+	if x != nil {
+		return x.Members
+	}
+	return nil
+}
+
+func (x *MembershipResponse) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+func (x *MembershipResponse) GetConfigIndex() uint64 {
+	if x != nil {
+		return x.ConfigIndex
+	}
+	return 0
+}
+
+func (x *MembershipResponse) GetCommitted() bool {
+	if x != nil {
+		return x.Committed
+	}
+	return false
+}
+
+func (x *MembershipResponse) GetLeaderHint() string {
+	if x != nil {
+		return x.LeaderHint
+	}
+	return ""
+}
+
+func (x *MembershipResponse) GetNotLeader() bool {
+	if x != nil {
+		return x.NotLeader
+	}
+	return false
+}
+
+func (x *MembershipResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
 var File_api_quorum_proto protoreflect.FileDescriptor
 
 const file_api_quorum_proto_rawDesc = "" +
@@ -1067,14 +1361,15 @@ const file_api_quorum_proto_rawDesc = "" +
 	"\x0econflict_index\x18\x04 \x01(\x04R\rconflictIndex\x12\x1d\n" +
 	"\n" +
 	"last_index\x18\x05 \x01(\x04R\tlastIndex\x12\x19\n" +
-	"\bread_ctx\x18\x06 \x01(\x04R\areadCtx\"\x99\x01\n" +
+	"\bread_ctx\x18\x06 \x01(\x04R\areadCtx\"\xb1\x01\n" +
 	"\x16InstallSnapshotRequest\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12\x1d\n" +
 	"\n" +
 	"last_index\x18\x03 \x01(\x04R\tlastIndex\x12\x1b\n" +
 	"\tlast_term\x18\x04 \x01(\x04R\blastTerm\x12\x12\n" +
-	"\x04data\x18\x05 \x01(\fR\x04data\"-\n" +
+	"\x04data\x18\x05 \x01(\fR\x04data\x12\x16\n" +
+	"\x06config\x18\x06 \x01(\fR\x06config\"-\n" +
 	"\x17InstallSnapshotResponse\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\";\n" +
 	"\n" +
@@ -1117,7 +1412,27 @@ const file_api_quorum_proto_rawDesc = "" +
 	"not_leader\x18\x06 \x01(\bR\tnotLeader\"\x0f\n" +
 	"\rStatusRequest\"$\n" +
 	"\x0eStatusResponse\x12\x12\n" +
-	"\x04json\x18\x01 \x01(\tR\x04json2\xf0\x01\n" +
+	"\x04json\x18\x01 \x01(\tR\x04json\"B\n" +
+	"\x06Member\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04addr\x18\x02 \x01(\tR\x04addr\x12\x14\n" +
+	"\x05voter\x18\x03 \x01(\bR\x05voter\"6\n" +
+	"\x10AddServerRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04addr\x18\x02 \x01(\tR\x04addr\"%\n" +
+	"\x13RemoveServerRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"\x10\n" +
+	"\x0eMembersRequest\"\xf2\x01\n" +
+	"\x12MembershipResponse\x12(\n" +
+	"\amembers\x18\x01 \x03(\v2\x0e.quorum.MemberR\amembers\x12\x1b\n" +
+	"\tleader_id\x18\x02 \x01(\tR\bleaderId\x12!\n" +
+	"\fconfig_index\x18\x03 \x01(\x04R\vconfigIndex\x12\x1c\n" +
+	"\tcommitted\x18\x04 \x01(\bR\tcommitted\x12\x1f\n" +
+	"\vleader_hint\x18\x05 \x01(\tR\n" +
+	"leaderHint\x12\x1d\n" +
+	"\n" +
+	"not_leader\x18\x06 \x01(\bR\tnotLeader\x12\x14\n" +
+	"\x05error\x18\a \x01(\tR\x05error2\xf0\x01\n" +
 	"\x04Raft\x12F\n" +
 	"\vRequestVote\x12\x1a.quorum.RequestVoteRequest\x1a\x1b.quorum.RequestVoteResponse\x12L\n" +
 	"\rAppendEntries\x12\x1c.quorum.AppendEntriesRequest\x1a\x1d.quorum.AppendEntriesResponse\x12R\n" +
@@ -1127,7 +1442,11 @@ const file_api_quorum_proto_rawDesc = "" +
 	"\x03Put\x12\x12.quorum.PutRequest\x1a\x15.quorum.WriteResponse\x126\n" +
 	"\x06Delete\x12\x15.quorum.DeleteRequest\x1a\x15.quorum.WriteResponse\x12;\n" +
 	"\x0eCompareAndSwap\x12\x12.quorum.CASRequest\x1a\x15.quorum.WriteResponse\x127\n" +
-	"\x06Status\x12\x15.quorum.StatusRequest\x1a\x16.quorum.StatusResponseB$Z\"github.com/bever209/quorum/api;apib\x06proto3"
+	"\x06Status\x12\x15.quorum.StatusRequest\x1a\x16.quorum.StatusResponse2\xd2\x01\n" +
+	"\x05Admin\x12A\n" +
+	"\tAddServer\x12\x18.quorum.AddServerRequest\x1a\x1a.quorum.MembershipResponse\x12G\n" +
+	"\fRemoveServer\x12\x1b.quorum.RemoveServerRequest\x1a\x1a.quorum.MembershipResponse\x12=\n" +
+	"\aMembers\x12\x16.quorum.MembersRequest\x1a\x1a.quorum.MembershipResponseB$Z\"github.com/bever209/quorum/api;apib\x06proto3"
 
 var (
 	file_api_quorum_proto_rawDescOnce sync.Once
@@ -1141,7 +1460,7 @@ func file_api_quorum_proto_rawDescGZIP() []byte {
 	return file_api_quorum_proto_rawDescData
 }
 
-var file_api_quorum_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_api_quorum_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_api_quorum_proto_goTypes = []any{
 	(*Entry)(nil),                   // 0: quorum.Entry
 	(*RequestVoteRequest)(nil),      // 1: quorum.RequestVoteRequest
@@ -1159,33 +1478,45 @@ var file_api_quorum_proto_goTypes = []any{
 	(*WriteResponse)(nil),           // 13: quorum.WriteResponse
 	(*StatusRequest)(nil),           // 14: quorum.StatusRequest
 	(*StatusResponse)(nil),          // 15: quorum.StatusResponse
+	(*Member)(nil),                  // 16: quorum.Member
+	(*AddServerRequest)(nil),        // 17: quorum.AddServerRequest
+	(*RemoveServerRequest)(nil),     // 18: quorum.RemoveServerRequest
+	(*MembersRequest)(nil),          // 19: quorum.MembersRequest
+	(*MembershipResponse)(nil),      // 20: quorum.MembershipResponse
 }
 var file_api_quorum_proto_depIdxs = []int32{
 	0,  // 0: quorum.AppendEntriesRequest.entries:type_name -> quorum.Entry
 	7,  // 1: quorum.PutRequest.client:type_name -> quorum.ClientInfo
 	7,  // 2: quorum.DeleteRequest.client:type_name -> quorum.ClientInfo
 	7,  // 3: quorum.CASRequest.client:type_name -> quorum.ClientInfo
-	1,  // 4: quorum.Raft.RequestVote:input_type -> quorum.RequestVoteRequest
-	3,  // 5: quorum.Raft.AppendEntries:input_type -> quorum.AppendEntriesRequest
-	5,  // 6: quorum.Raft.InstallSnapshot:input_type -> quorum.InstallSnapshotRequest
-	8,  // 7: quorum.KV.Get:input_type -> quorum.GetRequest
-	10, // 8: quorum.KV.Put:input_type -> quorum.PutRequest
-	11, // 9: quorum.KV.Delete:input_type -> quorum.DeleteRequest
-	12, // 10: quorum.KV.CompareAndSwap:input_type -> quorum.CASRequest
-	14, // 11: quorum.KV.Status:input_type -> quorum.StatusRequest
-	2,  // 12: quorum.Raft.RequestVote:output_type -> quorum.RequestVoteResponse
-	4,  // 13: quorum.Raft.AppendEntries:output_type -> quorum.AppendEntriesResponse
-	6,  // 14: quorum.Raft.InstallSnapshot:output_type -> quorum.InstallSnapshotResponse
-	9,  // 15: quorum.KV.Get:output_type -> quorum.GetResponse
-	13, // 16: quorum.KV.Put:output_type -> quorum.WriteResponse
-	13, // 17: quorum.KV.Delete:output_type -> quorum.WriteResponse
-	13, // 18: quorum.KV.CompareAndSwap:output_type -> quorum.WriteResponse
-	15, // 19: quorum.KV.Status:output_type -> quorum.StatusResponse
-	12, // [12:20] is the sub-list for method output_type
-	4,  // [4:12] is the sub-list for method input_type
-	4,  // [4:4] is the sub-list for extension type_name
-	4,  // [4:4] is the sub-list for extension extendee
-	0,  // [0:4] is the sub-list for field type_name
+	16, // 4: quorum.MembershipResponse.members:type_name -> quorum.Member
+	1,  // 5: quorum.Raft.RequestVote:input_type -> quorum.RequestVoteRequest
+	3,  // 6: quorum.Raft.AppendEntries:input_type -> quorum.AppendEntriesRequest
+	5,  // 7: quorum.Raft.InstallSnapshot:input_type -> quorum.InstallSnapshotRequest
+	8,  // 8: quorum.KV.Get:input_type -> quorum.GetRequest
+	10, // 9: quorum.KV.Put:input_type -> quorum.PutRequest
+	11, // 10: quorum.KV.Delete:input_type -> quorum.DeleteRequest
+	12, // 11: quorum.KV.CompareAndSwap:input_type -> quorum.CASRequest
+	14, // 12: quorum.KV.Status:input_type -> quorum.StatusRequest
+	17, // 13: quorum.Admin.AddServer:input_type -> quorum.AddServerRequest
+	18, // 14: quorum.Admin.RemoveServer:input_type -> quorum.RemoveServerRequest
+	19, // 15: quorum.Admin.Members:input_type -> quorum.MembersRequest
+	2,  // 16: quorum.Raft.RequestVote:output_type -> quorum.RequestVoteResponse
+	4,  // 17: quorum.Raft.AppendEntries:output_type -> quorum.AppendEntriesResponse
+	6,  // 18: quorum.Raft.InstallSnapshot:output_type -> quorum.InstallSnapshotResponse
+	9,  // 19: quorum.KV.Get:output_type -> quorum.GetResponse
+	13, // 20: quorum.KV.Put:output_type -> quorum.WriteResponse
+	13, // 21: quorum.KV.Delete:output_type -> quorum.WriteResponse
+	13, // 22: quorum.KV.CompareAndSwap:output_type -> quorum.WriteResponse
+	15, // 23: quorum.KV.Status:output_type -> quorum.StatusResponse
+	20, // 24: quorum.Admin.AddServer:output_type -> quorum.MembershipResponse
+	20, // 25: quorum.Admin.RemoveServer:output_type -> quorum.MembershipResponse
+	20, // 26: quorum.Admin.Members:output_type -> quorum.MembershipResponse
+	16, // [16:27] is the sub-list for method output_type
+	5,  // [5:16] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_api_quorum_proto_init() }
@@ -1199,9 +1530,9 @@ func file_api_quorum_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_quorum_proto_rawDesc), len(file_api_quorum_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   16,
+			NumMessages:   21,
 			NumExtensions: 0,
-			NumServices:   2,
+			NumServices:   3,
 		},
 		GoTypes:           file_api_quorum_proto_goTypes,
 		DependencyIndexes: file_api_quorum_proto_depIdxs,

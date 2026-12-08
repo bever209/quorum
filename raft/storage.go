@@ -50,6 +50,7 @@ func (m *MemoryStorage) Load() (HardState, Snapshot, []Entry, error) {
 	copy(out, m.entries)
 	snap := m.snap
 	snap.Data = append([]byte(nil), m.snap.Data...)
+	snap.Config = m.snap.Config.Clone()
 	return m.hs, snap, out, nil
 }
 
@@ -81,7 +82,7 @@ func (m *MemoryStorage) Append(entries []Entry) error {
 func (m *MemoryStorage) SaveSnapshot(snap Snapshot, remaining []Entry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.snap = Snapshot{LastIndex: snap.LastIndex, LastTerm: snap.LastTerm, Data: append([]byte(nil), snap.Data...)}
+	m.snap = Snapshot{LastIndex: snap.LastIndex, LastTerm: snap.LastTerm, Config: snap.Config.Clone(), Data: append([]byte(nil), snap.Data...)}
 	m.entries = cloneEntries(remaining)
 	return nil
 }
@@ -145,8 +146,9 @@ type walRecord struct {
 }
 
 type snapHeader struct {
-	LastIndex uint64 `json:"last_index"`
-	LastTerm  uint64 `json:"last_term"`
+	LastIndex uint64      `json:"last_index"`
+	LastTerm  uint64      `json:"last_term"`
+	Config    *Membership `json:"config,omitempty"` // absent in pre-membership snapshots
 }
 
 func (f *FileStorage) Load() (HardState, Snapshot, []Entry, error) {
@@ -172,6 +174,9 @@ func (f *FileStorage) Load() (HardState, Snapshot, []Entry, error) {
 			return hs, snap, nil, fmt.Errorf("snapshot header: %w", err)
 		}
 		snap = Snapshot{LastIndex: h.LastIndex, LastTerm: h.LastTerm, Data: b[4+hl:]}
+		if h.Config != nil {
+			snap.Config = *h.Config
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return hs, snap, nil, err
 	}
@@ -300,7 +305,12 @@ func (f *FileStorage) Append(entries []Entry) error {
 func (f *FileStorage) SaveSnapshot(snap Snapshot, remaining []Entry) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	h, _ := json.Marshal(snapHeader{LastIndex: snap.LastIndex, LastTerm: snap.LastTerm})
+	hdr := snapHeader{LastIndex: snap.LastIndex, LastTerm: snap.LastTerm}
+	if !snap.Config.Empty() {
+		c := snap.Config
+		hdr.Config = &c
+	}
+	h, _ := json.Marshal(hdr)
 	buf := make([]byte, 4, 4+len(h)+len(snap.Data))
 	binary.BigEndian.PutUint32(buf, uint32(len(h)))
 	buf = append(buf, h...)

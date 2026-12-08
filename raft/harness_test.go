@@ -17,7 +17,9 @@ import (
 type cluster struct {
 	t        *testing.T
 	net      *memnet.Network
-	ids      []string
+	ids      []string // every node ever started, including removed ones
+	initial  []string // bootstrap voters
+	joined   map[string]bool
 	nodes    map[string]*raft.Node
 	storages map[string]*raft.MemoryStorage
 	stops    map[string]chan struct{}
@@ -35,11 +37,12 @@ func newCluster(t *testing.T, n int) *cluster {
 	c := &cluster{
 		t: t, net: memnet.New(),
 		nodes: map[string]*raft.Node{}, storages: map[string]*raft.MemoryStorage{}, stops: map[string]chan struct{}{},
-		applied: map[string]map[uint64][]byte{}, maxIdx: map[string]uint64{},
+		applied: map[string]map[uint64][]byte{}, maxIdx: map[string]uint64{}, joined: map[string]bool{},
 	}
 	for i := 0; i < n; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i+1))
 	}
+	c.initial = append([]string(nil), c.ids...)
 	for _, id := range c.ids {
 		c.storages[id] = raft.NewMemoryStorage()
 		c.start(id)
@@ -50,8 +53,11 @@ func newCluster(t *testing.T, n int) *cluster {
 
 func (c *cluster) start(id string) {
 	applyCh := make(chan raft.ApplyMsg, 256)
+	c.mu.Lock()
+	join := c.joined[id]
+	c.mu.Unlock()
 	node, err := raft.NewNode(raft.Config{
-		ID: id, Peers: c.ids,
+		ID: id, Peers: c.initial, Join: join,
 		ElectionTimeout: 150 * time.Millisecond, HeartbeatInterval: 30 * time.Millisecond,
 		Storage: c.storages[id], Transport: c.net.Transport(id), ApplyCh: applyCh,
 	})
@@ -152,6 +158,17 @@ func (c *cluster) crash(id string) {
 
 func (c *cluster) restart(id string) {
 	c.crash(id)
+	c.start(id)
+}
+
+// addNode starts a brand-new node in join mode (outside the configuration).
+// It does not add it to the cluster; see addServer.
+func (c *cluster) addNode(id string) {
+	c.mu.Lock()
+	c.ids = append(c.ids, id)
+	c.joined[id] = true
+	c.storages[id] = raft.NewMemoryStorage()
+	c.mu.Unlock()
 	c.start(id)
 }
 

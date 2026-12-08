@@ -3,6 +3,8 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"sync"
 
 	"google.golang.org/grpc"
@@ -12,31 +14,84 @@ import (
 	"github.com/bever209/quorum/raft"
 )
 
-// GRPC is a raft.Transport that dials peers by address.
+// GRPC is a raft.Transport that dials peers by address. Addresses of servers
+// added at runtime arrive through SetPeerAddrs (raft.PeerAddrSetter).
 type GRPC struct {
 	mu    sync.Mutex
 	addrs map[string]string // node id -> host:port
-	conns map[string]api.RaftClient
+	conns map[string]*peerConn
 }
 
+type peerConn struct {
+	addr string
+	conn *grpc.ClientConn
+	rc   api.RaftClient
+}
+
+var errNoAddr = errors.New("transport: no address for peer")
+
 func NewGRPC(addrs map[string]string) *GRPC {
-	return &GRPC{addrs: addrs, conns: map[string]api.RaftClient{}}
+	cp := map[string]string{}
+	for k, v := range addrs {
+		cp[k] = v
+	}
+	return &GRPC{addrs: cp, conns: map[string]*peerConn{}}
+}
+
+// SetPeerAddrs records addresses from a cluster configuration. A peer whose
+// address changed is redialed on next use. Unknown ids are added; ids not in
+// the map are kept, since a removed server may still need to be reached
+// while the removal is uncommitted.
+func (g *GRPC) SetPeerAddrs(addrs map[string]string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for id, a := range addrs {
+		if a == "" || g.addrs[id] == a {
+			continue
+		}
+		g.addrs[id] = a
+		if pc, ok := g.conns[id]; ok {
+			pc.conn.Close()
+			delete(g.conns, id)
+		}
+	}
+}
+
+// Addr returns the address currently used for id.
+func (g *GRPC) Addr(id string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.addrs[id]
+}
+
+// Close closes every peer connection.
+func (g *GRPC) Close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for id, pc := range g.conns {
+		pc.conn.Close()
+		delete(g.conns, id)
+	}
 }
 
 func (g *GRPC) client(id string) (api.RaftClient, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if c, ok := g.conns[id]; ok {
-		return c, nil
+		return c.rc, nil
 	}
-	conn, err := grpc.NewClient(g.addrs[id],
+	addr := g.addrs[id]
+	if addr == "" {
+		return nil, errNoAddr
+	}
+	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(256<<20), grpc.MaxCallSendMsgSize(256<<20)))
 	if err != nil {
 		return nil, err
 	}
 	c := api.NewRaftClient(conn)
-	g.conns[id] = c
+	g.conns[id] = &peerConn{addr: addr, conn: conn, rc: c}
 	return c, nil
 }
 
@@ -74,7 +129,11 @@ func (g *GRPC) InstallSnapshot(ctx context.Context, to string, a *raft.InstallSn
 	if err != nil {
 		return nil, err
 	}
-	r, err := c.InstallSnapshot(ctx, &api.InstallSnapshotRequest{Term: a.Term, LeaderId: a.LeaderID, LastIndex: a.Snapshot.LastIndex, LastTerm: a.Snapshot.LastTerm, Data: a.Snapshot.Data})
+	req := &api.InstallSnapshotRequest{Term: a.Term, LeaderId: a.LeaderID, LastIndex: a.Snapshot.LastIndex, LastTerm: a.Snapshot.LastTerm, Data: a.Snapshot.Data}
+	if !a.Snapshot.Config.Empty() {
+		req.Config, _ = json.Marshal(a.Snapshot.Config)
+	}
+	r, err := c.InstallSnapshot(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +162,12 @@ func (s *RaftServer) AppendEntries(_ context.Context, r *api.AppendEntriesReques
 }
 
 func (s *RaftServer) InstallSnapshot(_ context.Context, r *api.InstallSnapshotRequest) (*api.InstallSnapshotResponse, error) {
-	rep := s.Node.HandleInstallSnapshot(&raft.InstallSnapshotArgs{Term: r.Term, LeaderID: r.LeaderId, Snapshot: raft.Snapshot{LastIndex: r.LastIndex, LastTerm: r.LastTerm, Data: r.Data}})
+	snap := raft.Snapshot{LastIndex: r.LastIndex, LastTerm: r.LastTerm, Data: r.Data}
+	if len(r.Config) > 0 {
+		if err := json.Unmarshal(r.Config, &snap.Config); err != nil {
+			return nil, err
+		}
+	}
+	rep := s.Node.HandleInstallSnapshot(&raft.InstallSnapshotArgs{Term: r.Term, LeaderID: r.LeaderId, Snapshot: snap})
 	return &api.InstallSnapshotResponse{Term: rep.Term}, nil
 }

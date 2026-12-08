@@ -23,6 +23,7 @@ type Client struct {
 	seq     atomic.Uint64
 	ids     []string
 	clients map[string]api.KVClient
+	admins  map[string]api.AdminClient
 	conns   []*grpc.ClientConn
 
 	mu     sync.Mutex
@@ -36,7 +37,7 @@ type Client struct {
 func New(addrs map[string]string) (*Client, error) {
 	b := make([]byte, 8)
 	rand.Read(b)
-	c := &Client{id: hex.EncodeToString(b), clients: map[string]api.KVClient{}, AttemptTimeout: time.Second}
+	c := &Client{id: hex.EncodeToString(b), clients: map[string]api.KVClient{}, admins: map[string]api.AdminClient{}, AttemptTimeout: time.Second}
 	for id, addr := range addrs {
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
@@ -45,6 +46,7 @@ func New(addrs map[string]string) (*Client, error) {
 		}
 		c.conns = append(c.conns, conn)
 		c.clients[id] = api.NewKVClient(conn)
+		c.admins[id] = api.NewAdminClient(conn)
 		c.ids = append(c.ids, id)
 	}
 	return c, nil
@@ -86,6 +88,11 @@ func (c *Client) setLeader(id string) {
 // node, and skips nodes that already failed in this sweep (a follower that
 // has not noticed the leader died will keep pointing at it).
 func (c *Client) do(ctx context.Context, fn func(ctx context.Context, kv api.KVClient) (hint string, err error)) error {
+	return c.doWith(ctx, c.AttemptTimeout, func(ctx context.Context, id string) (string, error) { return fn(ctx, c.clients[id]) })
+}
+
+// doWith is do with an explicit per-attempt timeout and a node id callback.
+func (c *Client) doWith(ctx context.Context, attempt time.Duration, fn func(ctx context.Context, id string) (hint string, err error)) error {
 	backoff := 5 * time.Millisecond
 	for {
 		tried := map[string]bool{}
@@ -97,8 +104,8 @@ func (c *Client) do(ctx context.Context, fn func(ctx context.Context, kv api.KVC
 				continue
 			}
 			tried[id] = true
-			actx, cancel := context.WithTimeout(ctx, c.AttemptTimeout)
-			hint, err := fn(actx, c.clients[id])
+			actx, cancel := context.WithTimeout(ctx, attempt)
+			hint, err := fn(actx, id)
 			cancel()
 			if err == nil && hint == "" {
 				c.setLeader(id)
@@ -208,4 +215,78 @@ func (c *Client) Status(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	return r.Json, nil
+}
+
+// Member is one server in the cluster configuration.
+type Member struct {
+	ID    string
+	Addr  string
+	Voter bool // false: a learner that is still catching up
+}
+
+// Membership is the leader's view of the configuration.
+type Membership struct {
+	Leader      string
+	Members     []Member
+	ConfigIndex uint64
+	Committed   bool
+}
+
+// ErrAdmin wraps an error the leader returned for a membership request.
+type ErrAdmin struct{ Msg string }
+
+func (e *ErrAdmin) Error() string { return "leader refused: " + e.Msg }
+
+func (c *Client) admin(ctx context.Context, call func(ctx context.Context, a api.AdminClient) (*api.MembershipResponse, error)) (*Membership, error) {
+	var out *api.MembershipResponse
+	// Adding a server waits for it to catch up, so each attempt may take as
+	// long as the caller allows.
+	attempt := c.AttemptTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		attempt = time.Until(dl)
+	}
+	err := c.doWith(ctx, attempt, func(ctx context.Context, id string) (string, error) {
+		r, err := call(ctx, c.admins[id])
+		if err != nil {
+			return "", err
+		}
+		if r.NotLeader {
+			return notLeader(r.LeaderHint), nil
+		}
+		out = r
+		return "", nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	m := &Membership{Leader: out.LeaderId, ConfigIndex: out.ConfigIndex, Committed: out.Committed}
+	for _, x := range out.Members {
+		m.Members = append(m.Members, Member{ID: x.Id, Addr: x.Addr, Voter: x.Voter})
+	}
+	if out.Error != "" {
+		return m, &ErrAdmin{Msg: out.Error}
+	}
+	return m, nil
+}
+
+// AddServer adds a node: it joins as a learner and is promoted to voter
+// once caught up. The call returns when the promotion has committed.
+func (c *Client) AddServer(ctx context.Context, id, addr string) (*Membership, error) {
+	return c.admin(ctx, func(ctx context.Context, a api.AdminClient) (*api.MembershipResponse, error) {
+		return a.AddServer(ctx, &api.AddServerRequest{Id: id, Addr: addr})
+	})
+}
+
+// RemoveServer removes a node (which may be the leader).
+func (c *Client) RemoveServer(ctx context.Context, id string) (*Membership, error) {
+	return c.admin(ctx, func(ctx context.Context, a api.AdminClient) (*api.MembershipResponse, error) {
+		return a.RemoveServer(ctx, &api.RemoveServerRequest{Id: id})
+	})
+}
+
+// Members returns the leader's current configuration.
+func (c *Client) Members(ctx context.Context) (*Membership, error) {
+	return c.admin(ctx, func(ctx context.Context, a api.AdminClient) (*api.MembershipResponse, error) {
+		return a.Members(ctx, &api.MembersRequest{})
+	})
 }

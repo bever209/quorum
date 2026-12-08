@@ -43,6 +43,50 @@ There was one subtle part. If the log gets truncated (a new leader overwrites co
 
 Result with the same 32 clients: **1,479 writes/s at a p50 of 20 ms, about 9.7x faster.** With 64 clients a 3-node cluster reaches 2,942 writes/s.
 
+## Membership changes
+
+The cluster can add and remove servers while it runs. I used single-server changes from chapter 4 of Diego Ongaro's dissertation, not joint consensus: each change adds or removes exactly one voter.
+
+**Why one server at a time is safe.** Take an old config with N voters and a new one with N+1 (or N-1). Any majority of the old config and any majority of the new one share at least one server. So there is never a moment where two disjoint groups can each elect a leader or each commit an entry, no matter which servers have switched to the new config yet. That is what lets each server switch on its own, without coordination.
+
+**The rules, as implemented** (`raft/membership.go`):
+
+1. A configuration is a log entry of its own type (`EntryConfig`, JSON voters, learners and addresses).
+2. Every server uses the latest configuration in its log, committed or not. A server switches the moment it appends the entry, not when it commits.
+3. If a config entry is truncated (a new leader overwrites it), the server goes back to the previous config: the latest config entry still in its log, else the one in its snapshot. I check this by recomputing the config after any truncation that reaches the current config's index.
+4. A snapshot stores the config as of the snapshot's index (not the latest one, which may come later and be uncommitted). It is written in the snapshot header on disk and sent with InstallSnapshot, so a restart or a new follower restores it.
+5. The leader accepts at most one uncommitted config entry. A second change is refused with `ErrConfigPending`.
+6. A new leader must commit an entry in its own term before it may start a change (`ErrNoTermCommit`). This is the fix for the bug Ongaro described in 2015: without it, a change from an old term that never committed and a new change could together allow two disjoint majorities. The no-op every leader appends on election satisfies this quickly.
+7. Every quorum uses the current voter set: commit index advancement, votes in pre-vote and real elections (only grants from current voters count), check-quorum, and ReadIndex acknowledgements.
+
+**Adding a server: the learner step.** A brand new server has an empty log. If it became a voter right away, a 3-node cluster would become 4 with quorum 3, and until the new server caught up, losing any one old server would stop all commits. So `AddServer` first commits a config with the new server as a learner. A learner gets the log and snapshots like any follower, but it never counts toward a quorum and never starts an election. The rule I chose for promotion: the learner's `matchIndex` must be within 128 entries of the leader's last index on 3 checks in a row, one heartbeat apart. Then the leader commits a second config that makes it a voter. If that has not happened after 20 election timeouts (6 s with the default 300 ms), the add is aborted and a config without the learner is proposed. The dissertation suggests counting rounds of replication against an election timeout, which handles a fast-moving log better; a fixed lag in entries was simpler to reason about and test. All three numbers are settings in `raft.Config`.
+
+A server that will join is started with `--join`. It then has no config at all, so it is not a voter in its own eyes and never campaigns. It sits idle until the leader starts replicating to it, and learns the cluster (including every member's address) from the config entries it receives.
+
+**Removing a server, including the leader.** The leader stops replicating to a removed server as soon as it appends the entry. That server never learns it was removed. It keeps timing out and asking for pre-votes, which the other servers refuse because they hear from a live leader. Even if it got past pre-vote during an election, it could not win: its log lacks the committed removal, and the overlap argument above means not enough servers would vote for it. Servers that do know they are outside the config, and learners, never start elections at all.
+
+A leader that removes itself keeps leading until the entry commits. During that time it does not count itself in any majority: not for commits, check-quorum or ReadIndex. Once the entry commits it steps down. It is outside the config, so it will not campaign again, and the remaining servers elect a new leader after one election timeout.
+
+**Things I found while building it.**
+
+- The removed follower being "permanently confused" surprised me at first. The dissertation accepts this, and the test `TestRemoveFollower` checks that a removed node left running for many election timeouts does not change the leader's term and never runs a real election.
+- When the leader removes itself, it steps down right after the commit, before any follower hears about the new commit index. So the followers commit the entry only when the next leader commits its no-op. That costs one election timeout of unavailability. A leadership transfer (TimeoutNow) would avoid it; I did not implement that.
+- The first version of `quorumd --listen` replaced this node's advertised address with its bind address in the peer map. With fixed membership that was harmless, but config entries now carry addresses, so in Docker other nodes would have tried to dial `0.0.0.0`. I found this by reading the code, not with a test, and fixed it by keeping the bind address separate.
+- The initial config is not a log entry; it comes from `--peers`. So every initial node must be started with the same `--peers`, and a node that joined must keep `--join` on restart. Otherwise, if it restarted before receiving any config entry, it would treat its `--peers` list as the cluster.
+
+**How it is tested.** Unit tests on the in-memory network cover adding a node that catches up and becomes a voter the quorum depends on, removing a follower, removing the leader (including the case where its removal must wait for the new majority), growing 3 to 5 and shrinking back, a second change refused while one is pending, a change during a partition whose minority-side entry is rolled back after healing, and restart restoring the config from both the log and a snapshot. A chaos scenario keeps adding and removing servers (6-node pool, 3 to 5 voters, leader included) while clients run under partitions, crashes and, in one variant, 10% message loss, and every history goes through the linearizability checker. An end-to-end test does the same steps over real gRPC and disk.
+
+To check the tests can fail, I broke one rule at a time and ran the membership tests:
+
+| rule broken | tests that failed |
+|---|---|
+| learners counted toward the commit quorum | `TestLearnerDoesNotCountTowardCommit` |
+| two uncommitted changes allowed | `TestConfigChangeRejectedWhilePending`, `TestConfigChangeRules` |
+| a leader being removed counts itself | `TestRemoveLeaderNeedsNewMajority` |
+| no current-term commit required | `TestConfigChangeRules` |
+| servers outside the config may campaign | `TestJoiningNodeDoesNotCampaign`, `TestAddServerCatchesUpAndBecomesVoter` |
+| no config rollback on truncation | `TestConfigRevertsOnTruncation`, `TestSnapshotRecordsConfig` |
+
 ## Bugs the tests found
 
 These are the ones worth writing down, because each was found by a test and not by reading the code.
@@ -59,6 +103,6 @@ The checker takes the full history (call time, return time, input, output) and s
 
 ## What I'd do next
 
-- Membership changes (joint consensus) so nodes can be added without a restart.
+- Leadership transfer (TimeoutNow), so a leader that removes itself, or is about to be restarted, can hand over without an election timeout.
 - Leader leases for reads without a heartbeat round, at the cost of trusting clocks.
 - Run the chaos suite under a deterministic simulator so any failure can be replayed exactly.

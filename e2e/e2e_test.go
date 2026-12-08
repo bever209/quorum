@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,16 +35,17 @@ func freePorts(t *testing.T, n int) []string {
 }
 
 type cluster struct {
-	t     *testing.T
-	peers map[string]string
-	dirs  map[string]string
-	mu    sync.Mutex
-	srvs  map[string]*server.Server
+	t      *testing.T
+	peers  map[string]string // bootstrap members
+	joined map[string]string // nodes started with Join (id -> addr)
+	dirs   map[string]string
+	mu     sync.Mutex
+	srvs   map[string]*server.Server
 }
 
 func newCluster(t *testing.T, n int) *cluster {
 	ports := freePorts(t, n)
-	c := &cluster{t: t, peers: map[string]string{}, dirs: map[string]string{}, srvs: map[string]*server.Server{}}
+	c := &cluster{t: t, peers: map[string]string{}, joined: map[string]string{}, dirs: map[string]string{}, srvs: map[string]*server.Server{}}
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("n%d", i+1)
 		c.peers[id] = ports[i]
@@ -52,7 +55,13 @@ func newCluster(t *testing.T, n int) *cluster {
 		c.start(id)
 	}
 	t.Cleanup(func() {
-		for id := range c.peers {
+		c.mu.Lock()
+		var ids []string
+		for id := range c.srvs {
+			ids = append(ids, id)
+		}
+		c.mu.Unlock()
+		for _, id := range ids {
 			c.stop(id)
 		}
 	})
@@ -62,8 +71,12 @@ func newCluster(t *testing.T, n int) *cluster {
 func (c *cluster) start(id string) {
 	var s *server.Server
 	var err error
+	peers, join := c.peers, false
+	if addr, ok := c.joined[id]; ok {
+		peers, join = map[string]string{id: addr}, true
+	}
 	for i := 0; i < 50; i++ { // the port may linger briefly after a stop
-		s, err = server.Start(server.Config{ID: id, Peers: c.peers, DataDir: c.dirs[id],
+		s, err = server.Start(server.Config{ID: id, Peers: peers, Join: join, DataDir: c.dirs[id],
 			ElectionTimeout: 150 * time.Millisecond, HeartbeatInterval: 30 * time.Millisecond, SnapshotEvery: 300})
 		if err == nil {
 			break
@@ -224,5 +237,116 @@ func TestLinearizableOverGRPC(t *testing.T) {
 	t.Logf("%d ops over gRPC (%d unknown) through 5 leader restarts: linearizable=%v", len(hist), unknown, res.OK)
 	if !res.OK {
 		t.Fatalf("not linearizable on %s:\n%s", res.BadKey, res.Detail)
+	}
+}
+
+// TestMembershipOverGRPC: start a 3-node cluster, start a fourth quorumd-like
+// server in join mode, add it with the admin RPC, remove the leader, then
+// restart everything from disk and check the configuration and data.
+func TestMembershipOverGRPC(t *testing.T) {
+	c := newCluster(t, 3)
+	n4 := freePorts(t, 1)[0]
+	c.joined["n4"] = n4
+	c.dirs["n4"] = t.TempDir()
+	c.start("n4")
+
+	all := map[string]string{"n4": n4}
+	for id, a := range c.peers {
+		all[id] = a
+	}
+	cl, err := client.New(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for i := 0; i < 200; i++ {
+		if err := cl.Put(ctx, fmt.Sprintf("k%d", i), "v"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := cl.AddServer(ctx, "n4", n4)
+	if err != nil {
+		t.Fatalf("add n4: %v", err)
+	}
+	if got := voters(m); got != "n1,n2,n3,n4" {
+		t.Fatalf("voters after add = %s", got)
+	}
+	// n4 got the data and is a full member.
+	waitFor(t, func() bool { v, ok := c.srv("n4").Store.StaleGet("k199"); return ok && v == "v" })
+
+	old := c.leader()
+	m, err = cl.RemoveServer(ctx, old)
+	if err != nil {
+		t.Fatalf("remove leader %s: %v", old, err)
+	}
+	if strings.Contains(voters(m), old) {
+		t.Fatalf("removed leader still listed: %s", voters(m))
+	}
+	if err := cl.Put(ctx, "after-remove", "x"); err != nil {
+		t.Fatal(err)
+	}
+	m, err = cl.Members(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Leader == old || !m.Committed || len(m.Members) != 3 {
+		t.Fatalf("members after removing %s: %+v", old, m)
+	}
+
+	// Restart every server from disk (the removed one too).
+	c.mu.Lock()
+	var ids []string
+	for id := range c.srvs {
+		ids = append(ids, id)
+	}
+	c.mu.Unlock()
+	for _, id := range ids {
+		c.stop(id)
+	}
+	for _, id := range ids {
+		c.start(id)
+	}
+	m, err = cl.Members(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(voters(m), old) || len(m.Members) != 3 {
+		t.Fatalf("config after full restart: %s", voters(m))
+	}
+	for _, k := range []string{"k0", "k199", "after-remove"} {
+		if _, found, err := cl.Get(ctx, k); err != nil || !found {
+			t.Fatalf("get %s after restart: found=%v err=%v", k, found, err)
+		}
+	}
+	t.Logf("added n4 over gRPC, removed leader %s, config %s survived a full restart", old, voters(m))
+}
+
+func voters(m *client.Membership) string {
+	var v []string
+	for _, x := range m.Members {
+		if x.Voter {
+			v = append(v, x.ID)
+		}
+	}
+	sort.Strings(v)
+	return strings.Join(v, ",")
+}
+
+func (c *cluster) srv(id string) *server.Server {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.srvs[id]
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

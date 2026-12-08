@@ -28,7 +28,14 @@ type Config struct {
 	ID       string
 	Peers    map[string]string // id -> raft/kv gRPC address (includes self)
 	HTTPAddr string            // status/metrics/REST; "" disables
-	DataDir  string            // "" = in-memory storage
+	// Listen is the gRPC bind address if it differs from the advertised
+	// address in Peers (for example inside a container).
+	Listen  string
+	DataDir string // "" = in-memory storage
+	// Join starts this node outside the configuration: it waits for the
+	// leader to add it (quorumctl add) instead of bootstrapping a cluster.
+	// Peers must still contain this node's own address.
+	Join bool
 
 	ElectionTimeout   time.Duration
 	HeartbeatInterval time.Duration
@@ -44,6 +51,7 @@ type Server struct {
 	grpc    *grpc.Server
 	http    *http.Server
 	storage raft.Storage
+	trans   *transport.GRPC
 	reg     *prometheus.Registry
 	lis     net.Listener
 
@@ -68,27 +76,33 @@ func Start(cfg Config) (*Server, error) {
 	for id := range cfg.Peers {
 		ids = append(ids, id)
 	}
-	lis, err := net.Listen("tcp", cfg.Peers[cfg.ID])
+	bind := cfg.Peers[cfg.ID]
+	if cfg.Listen != "" {
+		bind = cfg.Listen
+	}
+	lis, err := net.Listen("tcp", bind)
 	if err != nil {
 		return nil, err
 	}
 	applyCh := make(chan raft.ApplyMsg, 1024)
+	trans := transport.NewGRPC(cfg.Peers)
 	node, err := raft.NewNode(raft.Config{
-		ID: cfg.ID, Peers: ids,
+		ID: cfg.ID, Peers: ids, PeerAddrs: cfg.Peers, Join: cfg.Join,
 		ElectionTimeout: cfg.ElectionTimeout, HeartbeatInterval: cfg.HeartbeatInterval,
-		Storage: storage, Transport: transport.NewGRPC(cfg.Peers), ApplyCh: applyCh, Logf: cfg.Logf,
+		Storage: storage, Transport: trans, ApplyCh: applyCh, Logf: cfg.Logf,
 	})
 	if err != nil {
 		lis.Close()
 		return nil, err
 	}
-	s := &Server{cfg: cfg, Node: node, storage: storage, lis: lis}
+	s := &Server{cfg: cfg, Node: node, storage: storage, lis: lis, trans: trans}
 	s.Store = kv.New(node, applyCh, cfg.SnapshotEvery)
 	s.setupMetrics()
 
 	s.grpc = grpc.NewServer(grpc.MaxRecvMsgSize(256<<20), grpc.MaxSendMsgSize(256<<20))
 	api.RegisterRaftServer(s.grpc, &transport.RaftServer{Node: node})
 	api.RegisterKVServer(s.grpc, &kvService{s: s})
+	api.RegisterAdminServer(s.grpc, &adminService{s: s})
 	go s.grpc.Serve(lis)
 
 	if cfg.HTTPAddr != "" {
@@ -116,6 +130,7 @@ func (s *Server) Stop() {
 		s.Node.Stop()
 		s.Store.Stop()
 		s.storage.Close()
+		s.trans.Close()
 	})
 }
 
@@ -223,6 +238,70 @@ func (k *kvService) Get(ctx context.Context, r *api.GetRequest) (*api.GetRespons
 func (k *kvService) Status(context.Context, *api.StatusRequest) (*api.StatusResponse, error) {
 	b, _ := json.Marshal(k.s.Node.Status())
 	return &api.StatusResponse{Json: string(b)}, nil
+}
+
+// ---------------------------------------------------------------------------
+// gRPC Admin service (membership changes)
+// ---------------------------------------------------------------------------
+
+type adminService struct {
+	api.UnimplementedAdminServer
+	s *Server
+}
+
+func (a *adminService) notLeader() (*api.MembershipResponse, bool) {
+	if _, ok := a.s.Node.State(); ok {
+		return nil, false
+	}
+	return &api.MembershipResponse{NotLeader: true, LeaderHint: a.s.Node.Leader()}, true
+}
+
+func (a *adminService) reply(err error) (*api.MembershipResponse, error) {
+	if errors.Is(err, raft.ErrNotLeader) {
+		return &api.MembershipResponse{NotLeader: true, LeaderHint: a.s.Node.Leader()}, nil
+	}
+	m, idx, committed := a.s.Node.Membership()
+	r := &api.MembershipResponse{LeaderId: a.s.Node.Leader(), ConfigIndex: idx, Committed: committed}
+	addr := func(id string) string {
+		if v := m.Addrs[id]; v != "" {
+			return v
+		}
+		return a.s.trans.Addr(id)
+	}
+	for _, v := range m.Voters {
+		r.Members = append(r.Members, &api.Member{Id: v, Addr: addr(v), Voter: true})
+	}
+	for _, l := range m.Learners {
+		r.Members = append(r.Members, &api.Member{Id: l, Addr: addr(l)})
+	}
+	if err != nil {
+		r.Error = err.Error()
+	}
+	return r, nil
+}
+
+func (a *adminService) AddServer(ctx context.Context, r *api.AddServerRequest) (*api.MembershipResponse, error) {
+	if resp, ok := a.notLeader(); ok {
+		return resp, nil
+	}
+	if r.Id == "" || r.Addr == "" {
+		return a.reply(errors.New("add needs an id and an address"))
+	}
+	return a.reply(a.s.Node.AddServer(ctx, r.Id, r.Addr))
+}
+
+func (a *adminService) RemoveServer(ctx context.Context, r *api.RemoveServerRequest) (*api.MembershipResponse, error) {
+	if resp, ok := a.notLeader(); ok {
+		return resp, nil
+	}
+	return a.reply(a.s.Node.RemoveServer(ctx, r.Id))
+}
+
+func (a *adminService) Members(context.Context, *api.MembersRequest) (*api.MembershipResponse, error) {
+	if resp, ok := a.notLeader(); ok {
+		return resp, nil
+	}
+	return a.reply(nil)
 }
 
 // ---------------------------------------------------------------------------
