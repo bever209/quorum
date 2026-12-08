@@ -40,6 +40,9 @@ const (
 	// EntryNoop is appended by every new leader so it can commit entries from
 	// earlier terms (Raft §5.4.2) and serve ReadIndex requests.
 	EntryNoop
+	// EntryConfig holds a JSON Membership. It takes effect on every server
+	// as soon as it is appended to that server's log (dissertation 4.1).
+	EntryConfig
 )
 
 // Entry is one record in the replicated log.
@@ -60,7 +63,10 @@ type HardState struct {
 type Snapshot struct {
 	LastIndex uint64
 	LastTerm  uint64
-	Data      []byte
+	// Config is the cluster configuration as of LastIndex. It is empty in
+	// snapshots written before membership changes existed.
+	Config Membership
+	Data   []byte
 }
 
 // ApplyMsg is delivered to the state machine in log order.
@@ -135,6 +141,10 @@ type Status struct {
 	LastLogIndex  uint64            `json:"last_log_index"`
 	SnapshotIndex uint64            `json:"snapshot_index"`
 	Peers         []string          `json:"peers"`
+	Voters        []string          `json:"voters"`
+	Learners      []string          `json:"learners,omitempty"`
+	ConfigIndex   uint64            `json:"config_index"`
+	ConfigPending bool              `json:"config_pending"`
 	MatchIndex    map[string]uint64 `json:"match_index,omitempty"`
 	Elections     uint64            `json:"elections_started"`
 	LeaderChanges uint64            `json:"leader_changes"`
@@ -148,8 +158,25 @@ var (
 
 // Config configures a Node.
 type Config struct {
-	ID    string
-	Peers []string // all cluster members, including ID
+	ID string
+	// Peers is the bootstrap configuration: all initial voters, including
+	// ID. It is used only when neither the snapshot nor the log holds a
+	// configuration entry. Every initial member must be given the same list.
+	Peers []string
+	// PeerAddrs optionally gives addresses for the bootstrap peers; they are
+	// copied into configuration entries so newly added servers learn them.
+	PeerAddrs map[string]string
+	// Join starts the node with an empty bootstrap configuration: it is not
+	// a voter, never campaigns, and waits for a leader to add it.
+	Join bool
+
+	// Catch-up rule for new servers: a learner is promoted once its
+	// matchIndex is within LearnerMaxLag entries of the leader's last index
+	// on LearnerRounds consecutive checks one heartbeat apart. If that has
+	// not happened after LearnerTimeout the add is aborted.
+	LearnerMaxLag  int
+	LearnerRounds  int
+	LearnerTimeout time.Duration
 
 	ElectionTimeout   time.Duration // base; actual timeout is random in [base, 2*base)
 	HeartbeatInterval time.Duration
@@ -174,6 +201,15 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxEntriesPerMsg == 0 {
 		c.MaxEntriesPerMsg = 512
+	}
+	if c.LearnerMaxLag == 0 {
+		c.LearnerMaxLag = 128
+	}
+	if c.LearnerRounds == 0 {
+		c.LearnerRounds = 3
+	}
+	if c.LearnerTimeout == 0 {
+		c.LearnerTimeout = 20 * c.ElectionTimeout
 	}
 	if c.Logf == nil {
 		c.Logf = func(string, ...any) {}

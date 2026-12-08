@@ -186,6 +186,7 @@ func (t *transport) InstallSnapshot(ctx context.Context, to string, args *raft.I
 	}
 	a := *args
 	a.Snapshot.Data = append([]byte(nil), args.Snapshot.Data...)
+	a.Snapshot.Config = args.Snapshot.Config.Clone()
 	r := h.HandleInstallSnapshot(&a)
 	if t.net.replyLost(t.from, to) {
 		return nil, ErrUnreachable

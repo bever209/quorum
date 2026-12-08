@@ -2,6 +2,11 @@
 //
 //	quorumd --id n1 --peers n1=127.0.0.1:7001,n2=127.0.0.1:7002,n3=127.0.0.1:7003 \
 //	        --http 127.0.0.1:8001 --data ./data/n1
+//
+// To add a node to a running cluster, start it with --join and then run
+// `quorumctl add <id> <addr>` against the cluster:
+//
+//	quorumd --id n4 --join --peers n1=127.0.0.1:7001,...,n4=127.0.0.1:7004 --data ./data/n4
 package main
 
 import (
@@ -43,18 +48,16 @@ func main() {
 	hb := flag.Duration("heartbeat", 50*time.Millisecond, "heartbeat interval")
 	snapEvery := flag.Uint64("snapshot-every", 10000, "snapshot after this many applied entries (0 = never)")
 	verbose := flag.Bool("v", false, "log Raft state changes")
+	join := flag.Bool("join", os.Getenv("QUORUM_JOIN") != "", "join an existing cluster: start as a non-member and wait to be added (keep this flag on restarts)")
 	flag.Parse()
 
 	pm, err := parsePeers(*peers)
 	if err != nil || *id == "" || pm[*id] == "" {
 		log.Fatalf("need --id and --peers containing it (err=%v)", err)
 	}
-	if *listen != "" {
-		// In containers the advertised address (peer DNS name) differs from
-		// the bind address.
-		pm = copyWith(pm, *id, *listen)
-	}
-	cfg := server.Config{ID: *id, Peers: pm, HTTPAddr: *httpAddr, DataDir: *data,
+	// In containers the advertised address (peer DNS name) differs from the
+	// bind address. Only the advertised one goes into cluster configs.
+	cfg := server.Config{ID: *id, Peers: pm, Listen: *listen, HTTPAddr: *httpAddr, DataDir: *data, Join: *join,
 		ElectionTimeout: *et, HeartbeatInterval: *hb, SnapshotEvery: *snapEvery}
 	if *verbose {
 		cfg.Logf = log.Printf
@@ -76,13 +79,4 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
-}
-
-func copyWith(m map[string]string, k, v string) map[string]string {
-	out := map[string]string{}
-	for a, b := range m {
-		out[a] = b
-	}
-	out[k] = v
-	return out
 }

@@ -22,8 +22,16 @@ type Node struct {
 	mu  sync.Mutex
 	cfg Config
 	id  string
-	// peers excludes self.
-	peers []string
+
+	// Cluster configuration (see membership.go). conf is the latest config
+	// in the log, committed or not; confIndex is the index of the entry that
+	// set it (snapIndex if it came from the snapshot). snapConf is the
+	// config as of the snapshot. voterPeers is conf.Voters minus ourselves.
+	conf       Membership
+	confIndex  uint64
+	snapConf   Membership
+	selfVoter  bool
+	voterPeers []string
 
 	role     Role
 	term     uint64
@@ -57,7 +65,7 @@ type Node struct {
 	lastAck           map[string]time.Time // leader: last reply from each peer in this term
 	leaderSince       time.Time
 
-	replicateCh map[string]chan struct{}
+	repls       map[string]*repl
 	applyCond   *sync.Cond
 	pendingSnap *Snapshot
 
@@ -84,23 +92,18 @@ func NewNode(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		cfg:         cfg,
-		id:          cfg.ID,
-		term:        hs.Term,
-		votedFor:    hs.VotedFor,
-		snapshot:    snap,
-		nextIndex:   map[string]uint64{},
-		matchIndex:  map[string]uint64{},
-		lastAck:     map[string]time.Time{},
-		replicateCh: map[string]chan struct{}{},
-		stopCh:      make(chan struct{}),
-		persistCh:   make(chan struct{}, 1),
-		rng:         rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(len(cfg.ID))*7919)),
-	}
-	for _, p := range cfg.Peers {
-		if p != cfg.ID {
-			n.peers = append(n.peers, p)
-		}
+		cfg:        cfg,
+		id:         cfg.ID,
+		term:       hs.Term,
+		votedFor:   hs.VotedFor,
+		snapshot:   snap,
+		nextIndex:  map[string]uint64{},
+		matchIndex: map[string]uint64{},
+		lastAck:    map[string]time.Time{},
+		repls:      map[string]*repl{},
+		stopCh:     make(chan struct{}),
+		persistCh:  make(chan struct{}, 1),
+		rng:        rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(len(cfg.ID))*7919)),
 	}
 	n.log = append([]Entry{{Index: snap.LastIndex, Term: snap.LastTerm}}, entries...)
 	n.persistedIndex = n.lastIndex()
@@ -114,12 +117,27 @@ func NewNode(cfg Config) (*Node, error) {
 	n.applyCond = sync.NewCond(&n.mu)
 	n.resetElectionTimer()
 
-	for _, p := range n.peers {
-		ch := make(chan struct{}, 1)
-		n.replicateCh[p] = ch
-		n.wg.Add(1)
-		go n.replicator(p, ch)
+	// The configuration comes from the log, else the snapshot, else the
+	// bootstrap peer list (empty when joining an existing cluster).
+	if !snap.Config.Empty() {
+		n.snapConf = snap.Config.Clone()
+	} else if !cfg.Join {
+		n.snapConf = Membership{Voters: append([]string(nil), cfg.Peers...)}
+		sort.Strings(n.snapConf.Voters)
+		if len(cfg.PeerAddrs) > 0 {
+			n.snapConf.Addrs = map[string]string{}
+			for _, id := range cfg.Peers {
+				if a, ok := cfg.PeerAddrs[id]; ok {
+					n.snapConf.Addrs[id] = a
+				}
+			}
+		}
 	}
+	n.snapshot.Config = n.snapConf
+	n.mu.Lock()
+	n.refreshConf()
+	n.mu.Unlock()
+
 	n.wg.Add(3)
 	go n.ticker()
 	go n.applier()
@@ -169,8 +187,6 @@ func (n *Node) entriesFrom(i uint64, max int) []Entry {
 	return cloneEntries(n.log[start:end])
 }
 
-func (n *Node) quorum() int { return (len(n.peers)+1)/2 + 1 }
-
 func (n *Node) persistHardState() {
 	if err := n.cfg.Storage.SetHardState(HardState{Term: n.term, VotedFor: n.votedFor}); err != nil {
 		panic("raft: cannot persist hard state: " + err.Error())
@@ -214,7 +230,16 @@ func (n *Node) ticker() {
 		}
 		n.mu.Lock()
 		if n.role != Leader && time.Now().After(n.electionDeadline) {
-			n.startPreVote()
+			if n.selfVoter {
+				n.startPreVote()
+			} else {
+				// Learners and servers outside the configuration never
+				// campaign, so a removed server cannot disrupt the cluster.
+				n.resetElectionTimer()
+				if n.role != Follower {
+					n.becomeFollower(n.term, "")
+				}
+			}
 		} else if n.role == Leader {
 			n.checkQuorum()
 		}
@@ -227,7 +252,7 @@ func (n *Node) ticker() {
 // rejoining the cluster does not force a needless election.
 func (n *Node) startPreVote() {
 	n.resetElectionTimer()
-	if len(n.peers) == 0 {
+	if len(n.voterPeers) == 0 {
 		n.startElection()
 		return
 	}
@@ -235,8 +260,8 @@ func (n *Node) startPreVote() {
 	n.leader = ""
 	args := &RequestVoteArgs{Term: n.term + 1, CandidateID: n.id, LastLogIndex: n.lastIndex(), LastLogTerm: n.lastTerm(), PreVote: true}
 	startTerm := n.term
-	votes := 1
-	for _, p := range n.peers {
+	granted := map[string]bool{n.id: true}
+	for _, p := range n.voterPeers {
 		go func(p string) {
 			ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeout)
 			defer cancel()
@@ -254,8 +279,8 @@ func (n *Node) startPreVote() {
 				return
 			}
 			if reply.VoteGranted {
-				votes++
-				if votes >= n.quorum() {
+				granted[p] = true
+				if n.countVotes(granted) >= n.quorum() {
 					n.startElection()
 				}
 			}
@@ -272,14 +297,14 @@ func (n *Node) startElection() {
 	n.resetElectionTimer()
 	n.elections.Add(1)
 	n.cfg.Logf("%s: starting election for term %d", n.id, n.term)
-	if len(n.peers) == 0 {
+	if n.countVotes(map[string]bool{n.id: true}) >= n.quorum() {
 		n.becomeLeader()
 		return
 	}
 	args := &RequestVoteArgs{Term: n.term, CandidateID: n.id, LastLogIndex: n.lastIndex(), LastLogTerm: n.lastTerm()}
 	term := n.term
-	votes := 1
-	for _, p := range n.peers {
+	granted := map[string]bool{n.id: true}
+	for _, p := range n.voterPeers {
 		go func(p string) {
 			ctx, cancel := context.WithTimeout(context.Background(), n.cfg.ElectionTimeout)
 			defer cancel()
@@ -297,8 +322,8 @@ func (n *Node) startElection() {
 				return
 			}
 			if reply.VoteGranted {
-				votes++
-				if votes >= n.quorum() {
+				granted[p] = true
+				if n.countVotes(granted) >= n.quorum() {
 					n.becomeLeader()
 				}
 			}
@@ -306,14 +331,29 @@ func (n *Node) startElection() {
 	}
 }
 
+// countVotes counts the grants that come from voters of the current
+// configuration (which may have changed while the election ran).
+func (n *Node) countVotes(granted map[string]bool) int {
+	c := 0
+	for _, v := range n.conf.Voters {
+		if granted[v] {
+			c++
+		}
+	}
+	return c
+}
+
 // checkQuorum makes a leader that has lost contact with a majority step
 // down, so clients on its side of a partition fail fast and retry elsewhere.
 func (n *Node) checkQuorum() {
-	if len(n.peers) == 0 || time.Since(n.leaderSince) < 2*n.cfg.ElectionTimeout {
+	if time.Since(n.leaderSince) < 2*n.cfg.ElectionTimeout {
 		return
 	}
-	live := 1
-	for _, p := range n.peers {
+	live := 0
+	if n.selfVoter {
+		live = 1
+	}
+	for _, p := range n.voterPeers {
 		if time.Since(n.lastAck[p]) < 2*n.cfg.ElectionTimeout {
 			live++
 		}
@@ -331,7 +371,7 @@ func (n *Node) becomeLeader() {
 	n.leader = n.id
 	n.leaderSince = time.Now()
 	n.leaderChanges.Add(1)
-	for _, p := range n.peers {
+	for p := range n.repls {
 		n.nextIndex[p] = n.lastIndex() + 1
 		n.matchIndex[p] = 0
 	}
@@ -377,9 +417,9 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 // ---------------------------------------------------------------------------
 
 func (n *Node) signalReplicators() {
-	for _, ch := range n.replicateCh {
+	for _, r := range n.repls {
 		select {
-		case ch <- struct{}{}:
+		case r.wake <- struct{}{}:
 		default:
 		}
 	}
@@ -488,7 +528,13 @@ func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	return idx, n.term, nil
 }
 
-func (n *Node) replicator(peer string, wake chan struct{}) {
+// repl is the handle for one peer's replicator goroutine.
+type repl struct {
+	wake chan struct{}
+	stop chan struct{} // closed when the peer leaves the configuration
+}
+
+func (n *Node) replicator(peer string, r *repl) {
 	defer n.wg.Done()
 	hb := time.NewTicker(n.cfg.HeartbeatInterval)
 	defer hb.Stop()
@@ -496,7 +542,9 @@ func (n *Node) replicator(peer string, wake chan struct{}) {
 		select {
 		case <-n.stopCh:
 			return
-		case <-wake:
+		case <-r.stop:
+			return
+		case <-r.wake:
 		case <-hb.C:
 		}
 		// Keep sending while there is something to send so a lagging
@@ -504,6 +552,8 @@ func (n *Node) replicator(peer string, wake chan struct{}) {
 		for n.replicateOnce(peer) {
 			select {
 			case <-n.stopCh:
+				return
+			case <-r.stop:
 				return
 			default:
 			}
@@ -515,7 +565,7 @@ func (n *Node) replicator(peer string, wake chan struct{}) {
 // returns true if more work is pending immediately.
 func (n *Node) replicateOnce(peer string) bool {
 	n.mu.Lock()
-	if n.role != Leader || n.stopped {
+	if _, member := n.repls[peer]; n.role != Leader || n.stopped || !member {
 		n.mu.Unlock()
 		return false
 	}
@@ -549,7 +599,7 @@ func (n *Node) replicateOnce(peer string) bool {
 		n.resetElectionTimer()
 		return false
 	}
-	if n.role != Leader || n.term != term {
+	if _, member := n.repls[peer]; n.role != Leader || n.term != term || !member {
 		return false
 	}
 	n.lastAck[peer] = time.Now()
@@ -600,7 +650,7 @@ func (n *Node) sendSnapshot(peer string, term uint64, snap Snapshot) bool {
 		n.becomeFollower(reply.Term, "")
 		return false
 	}
-	if n.role != Leader || n.term != term {
+	if _, member := n.repls[peer]; n.role != Leader || n.term != term || !member {
 		return false
 	}
 	if snap.LastIndex > n.matchIndex[peer] {
@@ -611,16 +661,25 @@ func (n *Node) sendSnapshot(peer string, term uint64, snap Snapshot) bool {
 	return n.nextIndex[peer] <= n.lastIndex()
 }
 
-// maybeAdvanceCommit commits the highest index replicated on a majority whose
-// entry is from the current term (Raft §5.4.2: never count replicas to commit
-// an entry from an earlier term).
+// maybeAdvanceCommit commits the highest index replicated on a majority of
+// the current voters whose entry is from the current term (Raft §5.4.2:
+// never count replicas to commit an entry from an earlier term). Learners
+// are never counted, and neither is the leader itself if the latest config
+// removed it.
 func (n *Node) maybeAdvanceCommit() {
-	matches := []uint64{n.persistedIndex}
-	for _, p := range n.peers {
+	matches := make([]uint64, 0, len(n.conf.Voters))
+	if n.selfVoter {
+		matches = append(matches, n.persistedIndex)
+	}
+	for _, p := range n.voterPeers {
 		matches = append(matches, n.matchIndex[p])
 	}
+	q := n.quorum()
+	if len(matches) < q {
+		return
+	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i] > matches[j] })
-	candidate := matches[n.quorum()-1]
+	candidate := matches[q-1]
 	if candidate > n.commitIndex {
 		if t, ok := n.termAt(candidate); ok && t == n.term {
 			n.commitIndex = candidate
@@ -628,6 +687,13 @@ func (n *Node) maybeAdvanceCommit() {
 			// Tell followers about the new commit index promptly.
 			n.signalReplicators()
 		}
+	}
+	// A leader that removed itself leads until that entry commits, then
+	// steps down (dissertation 4.2.2). Being outside the configuration, it
+	// will not campaign again.
+	if n.role == Leader && !n.selfVoter && n.commitIndex >= n.confIndex {
+		n.cfg.Logf("%s: removed from configuration, stepping down", n.id)
+		n.becomeFollower(n.term, "")
 	}
 }
 
@@ -682,6 +748,7 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 
 	// Find the first entry that is new or conflicts, truncate, append.
 	var toAppend []Entry
+	confChanged := false
 	for i, e := range entries {
 		if e.Index > n.lastIndex() {
 			toAppend = entries[i:]
@@ -692,12 +759,24 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 			if n.persistedIndex >= e.Index {
 				n.persistedIndex = e.Index - 1
 			}
+			// Truncating a config entry reverts to the previous config.
+			if e.Index <= n.confIndex {
+				confChanged = true
+			}
 			toAppend = entries[i:]
 			break
 		}
 	}
 	if len(toAppend) > 0 {
 		n.log = append(n.log, cloneEntries(toAppend)...)
+		for _, e := range toAppend {
+			if e.Type == EntryConfig {
+				confChanged = true
+			}
+		}
+		if confChanged {
+			n.refreshConf()
+		}
 		n.persistFrom(toAppend[0].Index)
 	} else if n.persistedIndex < n.lastIndex() {
 		// Entries left over from our own leadership that the persister has
@@ -739,7 +818,11 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 		suffix = cloneEntries(n.log[snap.LastIndex-n.snapIndex()+1:])
 	}
 	n.log = append([]Entry{{Index: snap.LastIndex, Term: snap.LastTerm}}, suffix...)
-	n.snapshot = Snapshot{LastIndex: snap.LastIndex, LastTerm: snap.LastTerm, Data: append([]byte(nil), snap.Data...)}
+	if !snap.Config.Empty() {
+		n.snapConf = snap.Config.Clone()
+	}
+	n.snapshot = Snapshot{LastIndex: snap.LastIndex, LastTerm: snap.LastTerm, Config: n.snapConf, Data: append([]byte(nil), snap.Data...)}
+	n.refreshConf()
 	n.saveSnapshot()
 	n.commitIndex = snap.LastIndex
 	s := n.snapshot
@@ -802,9 +885,14 @@ func (n *Node) Snapshot(index uint64, data []byte) {
 		return
 	}
 	term, _ := n.termAt(index)
+	conf, _ := n.confAt(index)
 	n.log = append([]Entry{{Index: index, Term: term}}, n.log[index-n.snapIndex()+1:]...)
-	n.snapshot = Snapshot{LastIndex: index, LastTerm: term, Data: append([]byte(nil), data...)}
+	n.snapConf = conf
+	n.snapshot = Snapshot{LastIndex: index, LastTerm: term, Config: conf, Data: append([]byte(nil), data...)}
 	n.saveSnapshot()
+	if n.confIndex < index {
+		n.confIndex = index
+	}
 }
 
 // saveSnapshot persists n.snapshot and rewrites the WAL with the remaining
@@ -861,7 +949,11 @@ func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 	term := n.term
 	n.readSeq++
 	seq := n.readSeq
-	if len(n.peers) == 0 {
+	got, need := 0, n.quorum()
+	if n.selfVoter {
+		got = 1
+	}
+	if got >= need {
 		n.mu.Unlock()
 		return readIdx, nil
 	}
@@ -870,7 +962,7 @@ func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 		args *AppendEntriesArgs
 	}
 	var hbs []hb
-	for _, p := range n.peers {
+	for _, p := range n.voterPeers {
 		prev := n.nextIndex[p] - 1
 		if prev < n.snapIndex() {
 			prev = n.snapIndex()
@@ -902,7 +994,6 @@ func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 			acks <- reply.Term == term
 		}(h)
 	}
-	got, need := 1, n.quorum()
 	for i := 0; i < len(hbs); i++ {
 		select {
 		case ok := <-acks:
@@ -949,12 +1040,16 @@ func (n *Node) Status() Status {
 	s := Status{
 		ID: n.id, Role: n.role.String(), Term: n.term, Leader: n.leader, VotedFor: n.votedFor,
 		CommitIndex: n.commitIndex, AppliedIndex: n.lastApplied, LastLogIndex: n.lastIndex(),
-		SnapshotIndex: n.snapIndex(), Peers: append([]string(nil), n.cfg.Peers...),
+		SnapshotIndex: n.snapIndex(),
+		Voters:        append([]string(nil), n.conf.Voters...),
+		Learners:      append([]string(nil), n.conf.Learners...),
+		ConfigIndex:   n.confIndex, ConfigPending: n.confIndex > n.commitIndex,
 		Elections: n.elections.Load(), LeaderChanges: n.leaderChanges.Load(),
 	}
+	s.Peers = append(append([]string(nil), s.Voters...), s.Learners...)
 	if n.role == Leader {
 		s.MatchIndex = map[string]uint64{n.id: n.lastIndex()}
-		for _, p := range n.peers {
+		for p := range n.repls {
 			s.MatchIndex[p] = n.matchIndex[p]
 		}
 	}

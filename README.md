@@ -37,9 +37,10 @@ Zero errors in every run.
 | Package | What it does |
 |---|---|
 | [`raft/`](raft) | Raft: leader election with **pre-vote** and **check-quorum**, log replication with fast conflict backtracking, a no-op entry on election, **ReadIndex** linearizable reads, snapshots and InstallSnapshot, and **group commit** |
+| [`raft/membership.go`](raft/membership.go) | **Dynamic membership** with single-server changes (Raft dissertation, chapter 4): new servers join as non-voting **learners** and are promoted once caught up; any server can be removed, including the leader |
 | [`raft/storage.go`](raft/storage.go) | Durable storage: an append-only WAL with CRC32C per record and torn-write recovery, plus atomic-rename state and snapshot files |
 | [`kv/`](kv) | The state machine: put, delete, compare-and-swap, with client sessions for **exactly-once** writes across retries |
-| [`api/quorum.proto`](api/quorum.proto) | Protobuf definitions for the Raft RPCs and the public KV service |
+| [`api/quorum.proto`](api/quorum.proto) | Protobuf definitions for the Raft RPCs, the public KV service and the Admin (membership) service |
 | [`transport/`](transport), [`server/`](server) | gRPC transport, the server, an HTTP API, and **Prometheus** metrics at `/metrics` |
 | [`client/`](client) | Go client with leader discovery, redirects, retries and backoff |
 | [`memnet/`](memnet) | In-process network for tests: partitions, drops, delays, crashes |
@@ -49,7 +50,7 @@ Zero errors in every run.
 | [`cmd/`](cmd) | `quorumd` server, `quorumctl` CLI, `bench` load and failover benchmark |
 | [`deploy/`](deploy) | Dockerfile, docker-compose (5 nodes + Prometheus + dashboard), Kubernetes StatefulSet |
 
-About 4,700 lines of Go (not counting generated code) and 360 lines of TypeScript.
+About 6,400 lines of Go (not counting generated code) and 360 lines of TypeScript.
 
 ## Run it
 
@@ -72,6 +73,22 @@ scripts/cluster.sh restart 3             # it recovers from its WAL and catches 
 cd dashboard && npm ci && npm run dev
 ```
 
+### Add and remove nodes
+
+The cluster's membership can change while it runs, one server at a time.
+
+```sh
+# Start a new node in join mode. It is not a member yet and will not start elections.
+bin/quorumd --id n6 --join --peers n6=127.0.0.1:7006 --http 127.0.0.1:8006 --data ./data/n6 &
+export QUORUM_PEERS=$QUORUM_PEERS,n6=127.0.0.1:7006
+
+bin/quorumctl add n6 127.0.0.1:7006   # joins as a learner, promoted to voter once caught up
+bin/quorumctl members                 # voters and learners, as the leader sees them
+bin/quorumctl remove n2               # any member, including the current leader
+```
+
+`add` returns once the promotion has committed (it waits up to 60 s by default). It fails if another change is still in progress, or if the new node does not catch up within the timeout, in which case the learner is removed again. Keep `--join` on that node's command line when you restart it. `/status` shows `voters`, `learners`, `config_index` and `config_pending`.
+
 HTTP works too: `curl -X PUT localhost:8001/kv/x -d '{"value":"1"}'`, `curl localhost:8001/metrics`.
 
 With Docker: `docker compose up --build` starts five nodes, Prometheus on :9090 and the dashboard on :5173. For Kubernetes: `kubectl apply -f deploy/k8s/quorum.yaml`. (The Docker and Kubernetes files are checked by CI's image build, but I developed and benchmarked everything on bare processes.)
@@ -87,13 +104,14 @@ cd dashboard && npm test
 What the tests cover:
 
 - **Raft unit tests** (11), on the fault-injecting network: initial election, re-election after a leader partition, pre-vote stops a rejoining node from disrupting a healthy leader, no commits without a quorum, follower and leader crash with recovery from disk, divergent logs being repaired, constant churn on an unreliable network, snapshots and catch-up, and ReadIndex refusing to serve without a quorum.
+- **Membership tests** (14): a new node catches up as a learner and becomes a voter that the quorum then depends on; a caught-up learner plus the leader cannot commit in a 3-voter cluster; removing a follower (which keeps running and must not disrupt); removing the leader; a leader whose removal is pending does not count itself; growing 3 to 5 and shrinking back to 3; a second change is refused while one is pending; a change during a partition, with the minority leader's uncommitted change rolled back after healing; a full restart restores the config from the log and from a snapshot; plus direct checks of the leader-side rules, config rollback on log truncation, snapshot config, and that a joining node never campaigns.
 - **Storage tests**: round trip, a torn final write, a corrupted record, snapshots.
-- **Chaos tests**: concurrent clients run gets, puts and CAS while the harness partitions, crashes and restarts nodes and drops or delays messages. Every history goes through the linearizability checker.
-- **End-to-end tests** over real gRPC and real disk: every acknowledged write survives four leader kills and a full cluster restart, and histories stay linearizable through repeated leader restarts.
+- **Chaos tests**: concurrent clients run gets, puts and CAS while the harness partitions, crashes and restarts nodes and drops or delays messages. Every history goes through the linearizability checker. One scenario also changes membership the whole time: from a pool of 6 nodes it adds and removes voters (the leader included), keeping 3 to 5, and at the end checks that every member agrees on one committed config.
+- **End-to-end tests** over real gRPC and real disk: every acknowledged write survives four leader kills and a full cluster restart, histories stay linearizable through repeated leader restarts, and a node started with `--join` is added through the Admin RPC, the leader is removed, and the new config and data survive a full restart.
 
 ## Write-up
 
-The longer story, including the design decisions, the bugs the tests found, and how group commit gave a 9.7x write speedup, is in [`docs/DESIGN.md`](docs/DESIGN.md).
+The longer story, including the design decisions, the bugs the tests found, how group commit gave a 9.7x write speedup, and how membership changes work, is in [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## License
 

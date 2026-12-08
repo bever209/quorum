@@ -24,19 +24,35 @@ type replica struct {
 
 type cluster struct {
 	t         *testing.T
-	ids       []string
+	ids       []string // every node, including spares that start outside the config
+	initial   []string // bootstrap voters
+	joined    map[string]bool
 	net       *memnet.Network
 	mu        sync.Mutex
 	reps      map[string]*replica
 	storages  map[string]*raft.MemoryStorage
 	epoch     time.Time
 	restartMu sync.Mutex
+
+	confMu  sync.Mutex
+	adds    int // successful membership changes
+	removes int
+	refused map[string]int // failed attempts by error
 }
 
-func newCluster(t *testing.T, n int) *cluster {
-	c := &cluster{t: t, net: memnet.New(), reps: map[string]*replica{}, storages: map[string]*raft.MemoryStorage{}, epoch: time.Now()}
-	for i := 0; i < n; i++ {
-		c.ids = append(c.ids, fmt.Sprintf("n%d", i+1))
+// newCluster starts n voters plus `spares` nodes in join mode, which are
+// outside the configuration until a membership change adds them.
+func newCluster(t *testing.T, n, spares int) *cluster {
+	c := &cluster{t: t, net: memnet.New(), reps: map[string]*replica{}, storages: map[string]*raft.MemoryStorage{},
+		epoch: time.Now(), joined: map[string]bool{}, refused: map[string]int{}}
+	for i := 0; i < n+spares; i++ {
+		id := fmt.Sprintf("n%d", i+1)
+		c.ids = append(c.ids, id)
+		if i < n {
+			c.initial = append(c.initial, id)
+		} else {
+			c.joined[id] = true
+		}
 	}
 	for _, id := range c.ids {
 		c.storages[id] = raft.NewMemoryStorage()
@@ -61,7 +77,7 @@ func (c *cluster) startIfDown(id string) {
 
 func (c *cluster) start(id string) {
 	ch := make(chan raft.ApplyMsg, 256)
-	node, err := raft.NewNode(raft.Config{ID: id, Peers: c.ids, ElectionTimeout: 150 * time.Millisecond,
+	node, err := raft.NewNode(raft.Config{ID: id, Peers: c.initial, Join: c.joined[id], ElectionTimeout: 150 * time.Millisecond,
 		HeartbeatInterval: 30 * time.Millisecond, Storage: c.storages[id], Transport: c.net.Transport(id), ApplyCh: ch})
 	if err != nil {
 		c.t.Fatal(err)
@@ -220,10 +236,13 @@ type scenario struct {
 	maxDelay time.Duration
 	nemesis  func(c *cluster, rng *rand.Rand, stop <-chan struct{})
 	stale    bool
+	spares   int // extra nodes that start outside the configuration
+	// after, if set, runs once the clients have stopped (before checking).
+	after func(c *cluster)
 }
 
 func runScenario(t *testing.T, sc scenario) linearizability.Result {
-	c := newCluster(t, sc.nodes)
+	c := newCluster(t, sc.nodes, sc.spares)
 	c.net.SetUnreliable(sc.drop, 0, sc.maxDelay)
 	var mu sync.Mutex
 	var history []linearizability.Op
@@ -246,6 +265,9 @@ func runScenario(t *testing.T, sc scenario) linearizability.Result {
 	time.Sleep(sc.duration)
 	close(stop)
 	wg.Wait()
+	if sc.after != nil {
+		sc.after(c)
+	}
 
 	unknown := 0
 	for _, op := range history {
@@ -328,6 +350,120 @@ func everything(c *cluster, rng *rand.Rand, stop <-chan struct{}) {
 	<-done
 }
 
+// leaderRep returns the replica that is leader in the highest term, if any.
+func (c *cluster) leaderRep() *replica {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var best *replica
+	var top uint64
+	for _, r := range c.reps {
+		if term, ok := r.node.State(); ok && term >= top {
+			best, top = r, term
+		}
+	}
+	return best
+}
+
+// membershipChanges keeps changing the configuration through the leader:
+// it adds a non-voter (spare or previously removed node) or removes a
+// random voter, which may be the leader itself. Voters stay between 3 and 5.
+func membershipChanges(c *cluster, rng *rand.Rand, stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(time.Duration(150+rng.Intn(350)) * time.Millisecond):
+		}
+		r := c.leaderRep()
+		if r == nil {
+			continue
+		}
+		m, _, _ := r.node.Membership()
+		var outside []string
+		for _, id := range c.ids {
+			if !m.IsVoter(id) {
+				outside = append(outside, id)
+			}
+		}
+		add := len(m.Voters) < 5 && len(outside) > 0 && (len(m.Voters) <= 3 || rng.Intn(2) == 0)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		var err error
+		var what string
+		if add {
+			id := outside[rng.Intn(len(outside))]
+			what = "add " + id
+			err = r.node.AddServer(ctx, id, "")
+		} else if len(m.Voters) > 3 {
+			id := m.Voters[rng.Intn(len(m.Voters))]
+			what = "remove " + id
+			err = r.node.RemoveServer(ctx, id)
+		}
+		cancel()
+		if what == "" {
+			continue
+		}
+		c.confMu.Lock()
+		switch {
+		case err != nil:
+			c.refused[err.Error()]++
+		case add:
+			c.adds++
+		default:
+			c.removes++
+		}
+		c.confMu.Unlock()
+		if err == nil {
+			c.t.Logf("membership: %s ok", what)
+		}
+	}
+}
+
+// checkConfigConverges heals everything and waits until all running nodes
+// that are members agree on one committed configuration of 3 to 5 voters.
+func checkConfigConverges(c *cluster) {
+	c.net.SetUnreliable(0, 0, 0)
+	c.net.Heal()
+	for _, id := range c.ids {
+		c.startIfDown(id)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	var why string
+	for time.Now().Before(deadline) {
+		why = ""
+		r := c.leaderRep()
+		if r == nil {
+			why = "no leader"
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		want, _, _ := r.node.Membership()
+		if n := len(want.Voters); n < 3 || n > 5 {
+			c.t.Fatalf("leader's config has %d voters: %v", n, want.Voters)
+		}
+		for _, id := range want.Voters {
+			rr := c.rep(id)
+			if rr == nil {
+				why = id + " down"
+				break
+			}
+			m, idx, committed := rr.node.Membership()
+			if fmt.Sprint(m.Voters) != fmt.Sprint(want.Voters) || !committed {
+				why = fmt.Sprintf("%s has %v @%d committed=%v, leader has %v", id, m.Voters, idx, committed, want.Voters)
+				break
+			}
+		}
+		if why == "" {
+			c.confMu.Lock()
+			c.t.Logf("final config %v (learners %v); %d adds, %d removes succeeded; refused: %v",
+				want.Voters, want.Learners, c.adds, c.removes, c.refused)
+			c.confMu.Unlock()
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.t.Fatalf("configuration did not converge: %s", why)
+}
+
 func dur(short, long time.Duration) time.Duration {
 	if testing.Short() {
 		return short
@@ -361,6 +497,40 @@ func TestLinearizableEverything(t *testing.T) {
 		duration: dur(3*time.Second, 15*time.Second), drop: 0.1, maxDelay: 25 * time.Millisecond, nemesis: everything})
 	if !r.OK {
 		t.Fatalf("not linearizable on key %s:\n%s", r.BadKey, r.Detail)
+	}
+}
+
+// TestLinearizableMembershipChanges: the cluster grows and shrinks between
+// 3 and 5 voters (from a pool of 6 nodes, removing the leader too) while
+// clients run and the network partitions and nodes crash and restart.
+func TestLinearizableMembershipChanges(t *testing.T) {
+	for _, sc := range []scenario{
+		{name: "membership+partitions+crashes", nodes: 3, spares: 3, clients: 8, keys: 5,
+			duration: dur(4*time.Second, 15*time.Second)},
+		{name: "membership+partitions+crashes+10%-loss+delay", nodes: 3, spares: 3, clients: 8, keys: 5,
+			duration: dur(3*time.Second, 15*time.Second), drop: 0.1, maxDelay: 25 * time.Millisecond},
+	} {
+		var changes int
+		sc.nemesis = func(c *cluster, rng *rand.Rand, stop <-chan struct{}) {
+			done := make(chan struct{})
+			mrng := rand.New(rand.NewSource(rng.Int63()))
+			go func() { membershipChanges(c, mrng, stop); close(done) }()
+			everything(c, rng, stop)
+			<-done
+		}
+		sc.after = func(c *cluster) {
+			checkConfigConverges(c)
+			c.confMu.Lock()
+			changes = c.adds + c.removes
+			c.confMu.Unlock()
+		}
+		r := runScenario(t, sc)
+		if !r.OK {
+			t.Fatalf("%s: not linearizable on key %s:\n%s", sc.name, r.BadKey, r.Detail)
+		}
+		if changes == 0 {
+			t.Fatalf("%s: no membership change succeeded, so the scenario tested nothing", sc.name)
+		}
 	}
 }
 
