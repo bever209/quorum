@@ -121,7 +121,32 @@ func Start(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) Stop() {
+// StopOption changes how Stop shuts the server down.
+type StopOption func(*stopOpts)
+
+type stopOpts struct {
+	graceful bool
+	timeout  time.Duration
+}
+
+// Graceful makes Stop hand leadership to another voter first, if this node
+// is the leader, so the cluster does not wait out an election timeout. It
+// waits up to timeout for the transfer and for the new leader to make
+// contact; after that it stops anyway.
+func Graceful(timeout time.Duration) StopOption {
+	return func(o *stopOpts) { o.graceful, o.timeout = true, timeout }
+}
+
+// Stop shuts the server down. With Graceful, a leader transfers leadership
+// before stopping.
+func (s *Server) Stop(opts ...StopOption) {
+	var o stopOpts
+	for _, f := range opts {
+		f(&o)
+	}
+	if o.graceful {
+		s.handOff(o.timeout)
+	}
 	s.stopOnce.Do(func() {
 		if s.http != nil {
 			s.http.Close()
@@ -132,6 +157,30 @@ func (s *Server) Stop() {
 		s.storage.Close()
 		s.trans.Close()
 	})
+}
+
+// handOff transfers leadership away from this node if it leads, then keeps
+// serving Raft RPCs until it hears from the new leader, so the votes and
+// replies the new leader needs are not cut off by the shutdown.
+func (s *Server) handOff(timeout time.Duration) {
+	if _, leader := s.Node.State(); !leader {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	target, err := s.Node.TransferLeadership(ctx, "")
+	if s.cfg.Logf != nil {
+		s.cfg.Logf("%s: leadership transfer to %s before shutdown: err=%v", s.cfg.ID, target, err)
+	}
+	if err != nil {
+		return
+	}
+	for ctx.Err() == nil {
+		if l := s.Node.Leader(); l != "" && l != s.cfg.ID {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func (s *Server) setupMetrics() {
@@ -295,6 +344,21 @@ func (a *adminService) RemoveServer(ctx context.Context, r *api.RemoveServerRequ
 		return resp, nil
 	}
 	return a.reply(a.s.Node.RemoveServer(ctx, r.Id))
+}
+
+func (a *adminService) TransferLeadership(ctx context.Context, r *api.TransferRequest) (*api.TransferResponse, error) {
+	if _, ok := a.s.Node.State(); !ok {
+		return &api.TransferResponse{NotLeader: true, LeaderHint: a.s.Node.Leader()}, nil
+	}
+	target, err := a.s.Node.TransferLeadership(ctx, r.Id)
+	if errors.Is(err, raft.ErrNotLeader) && !errors.Is(err, raft.ErrTransferring) {
+		return &api.TransferResponse{NotLeader: true, LeaderHint: a.s.Node.Leader()}, nil
+	}
+	resp := &api.TransferResponse{Target: target}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp, nil
 }
 
 func (a *adminService) Members(context.Context, *api.MembersRequest) (*api.MembershipResponse, error) {

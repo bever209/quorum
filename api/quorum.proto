@@ -9,6 +9,9 @@ service Raft {
   rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse);
   rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
   rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
+  // TimeoutNow asks the target of a leadership transfer to start an
+  // election immediately (Raft dissertation 3.10).
+  rpc TimeoutNow(TimeoutNowRequest) returns (TimeoutNowResponse);
 }
 
 // KV is the client-facing service.
@@ -28,6 +31,10 @@ service Admin {
   rpc AddServer(AddServerRequest) returns (MembershipResponse);
   rpc RemoveServer(RemoveServerRequest) returns (MembershipResponse);
   rpc Members(MembersRequest) returns (MembershipResponse);
+  // TransferLeadership hands leadership to the given voter, or to the most
+  // caught-up voter if id is empty. It returns once the leader has stepped
+  // down or the transfer timed out.
+  rpc TransferLeadership(TransferRequest) returns (TransferResponse);
 }
 
 message Entry {
@@ -43,6 +50,8 @@ message RequestVoteRequest {
   uint64 last_log_index = 3;
   uint64 last_log_term = 4;
   bool pre_vote = 5;
+  // Set when a leadership transfer (TimeoutNow) started this election.
+  bool transfer = 6;
 }
 
 message RequestVoteResponse {
@@ -67,6 +76,15 @@ message AppendEntriesResponse {
   uint64 conflict_index = 4;
   uint64 last_index = 5;
   uint64 read_ctx = 6;
+}
+
+message TimeoutNowRequest {
+  uint64 term = 1;
+  string leader_id = 2;
+}
+
+message TimeoutNowResponse {
+  uint64 term = 1;
 }
 
 message InstallSnapshotRequest {
@@ -163,4 +181,17 @@ message MembershipResponse {
   bool not_leader = 6;
   // Set when the leader refused or could not finish the change.
   string error = 7;
+}
+
+message TransferRequest {
+  string id = 1; // empty: pick the most caught-up voter
+}
+
+message TransferResponse {
+  string leader_hint = 1;
+  bool not_leader = 2;
+  // The node the leader handed over to.
+  string target = 3;
+  // Set when the transfer could not start or timed out.
+  string error = 4;
 }

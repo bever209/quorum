@@ -34,10 +34,12 @@ type cluster struct {
 	epoch     time.Time
 	restartMu sync.Mutex
 
-	confMu  sync.Mutex
-	adds    int // successful membership changes
-	removes int
-	refused map[string]int // failed attempts by error
+	confMu    sync.Mutex
+	adds      int // successful membership changes
+	removes   int
+	transfers int            // leadership transfers that completed
+	tried     int            // leadership transfers attempted
+	refused   map[string]int // failed attempts by error
 }
 
 // newCluster starts n voters plus `spares` nodes in join mode, which are
@@ -275,10 +277,14 @@ func runScenario(t *testing.T, sc scenario) linearizability.Result {
 			unknown++
 		}
 	}
-	res := linearizability.Check(history, 60*time.Second)
+	// The fault-free membership run records about 400,000 ops, and with
+	// -race checking them takes 50 to 56 s, too close to a 60 s budget.
+	checkStart := time.Now()
+	res := linearizability.Check(history, 180*time.Second)
+	checkTook := time.Since(checkStart)
 	msgs, dropped := c.net.Stats()
-	t.Logf("%s: %d ops (%d with unknown outcome) on %d keys, %d messages (%d dropped) -> linearizable=%v timedOut=%v",
-		sc.name, len(history), unknown, res.Keys, msgs, dropped, res.OK, res.TimedOut)
+	t.Logf("%s: %d ops (%d with unknown outcome) on %d keys, %d messages (%d dropped) -> linearizable=%v timedOut=%v (checked in %v)",
+		sc.name, len(history), unknown, res.Keys, msgs, dropped, res.OK, res.TimedOut, checkTook.Round(time.Millisecond))
 	if res.TimedOut {
 		t.Fatalf("%s: checker timed out", sc.name)
 	}
@@ -367,6 +373,9 @@ func (c *cluster) leaderRep() *replica {
 // membershipChanges keeps changing the configuration through the leader:
 // it adds a non-voter (spare or previously removed node) or removes a
 // random voter, which may be the leader itself. Voters stay between 3 and 5.
+// About one step in three is a leadership transfer instead, to a random
+// voter or (with no target) to the one the leader picks. The first step is
+// always a transfer, so even a short run tries one.
 func membershipChanges(c *cluster, rng *rand.Rand, stop <-chan struct{}) {
 	for {
 		select {
@@ -389,6 +398,30 @@ func membershipChanges(c *cluster, rng *rand.Rand, stop <-chan struct{}) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		var err error
 		var what string
+		c.confMu.Lock()
+		first := c.tried == 0
+		c.confMu.Unlock()
+		if first || rng.Intn(3) == 0 {
+			target := ""
+			if rng.Intn(2) == 0 {
+				target = m.Voters[rng.Intn(len(m.Voters))]
+			}
+			var got string
+			got, err = r.node.TransferLeadership(ctx, target)
+			cancel()
+			c.confMu.Lock()
+			c.tried++
+			if err != nil {
+				c.refused["transfer: "+err.Error()]++
+			} else {
+				c.transfers++
+			}
+			c.confMu.Unlock()
+			if err == nil {
+				c.t.Logf("transfer to %q (chose %s) ok", target, got)
+			}
+			continue
+		}
 		if add {
 			id := outside[rng.Intn(len(outside))]
 			what = "add " + id
@@ -454,8 +487,8 @@ func checkConfigConverges(c *cluster) {
 		}
 		if why == "" {
 			c.confMu.Lock()
-			c.t.Logf("final config %v (learners %v); %d adds, %d removes succeeded; refused: %v",
-				want.Voters, want.Learners, c.adds, c.removes, c.refused)
+			c.t.Logf("final config %v (learners %v); %d adds, %d removes, %d transfers succeeded; refused: %v",
+				want.Voters, want.Learners, c.adds, c.removes, c.transfers, c.refused)
 			c.confMu.Unlock()
 			return
 		}
@@ -501,16 +534,23 @@ func TestLinearizableEverything(t *testing.T) {
 }
 
 // TestLinearizableMembershipChanges: the cluster grows and shrinks between
-// 3 and 5 voters (from a pool of 6 nodes, removing the leader too) while
-// clients run and the network partitions and nodes crash and restart.
+// 3 and 5 voters (from a pool of 6 nodes, removing the leader too) and
+// leadership is transferred at random, while clients run and the network
+// partitions and nodes crash and restart.
 func TestLinearizableMembershipChanges(t *testing.T) {
+	totalTransfers := 0
+	defer func() {
+		if !t.Failed() && totalTransfers == 0 {
+			t.Fatal("no leadership transfer succeeded in any variant")
+		}
+	}()
 	for _, sc := range []scenario{
 		{name: "membership+partitions+crashes", nodes: 3, spares: 3, clients: 8, keys: 5,
 			duration: dur(4*time.Second, 15*time.Second)},
 		{name: "membership+partitions+crashes+10%-loss+delay", nodes: 3, spares: 3, clients: 8, keys: 5,
 			duration: dur(3*time.Second, 15*time.Second), drop: 0.1, maxDelay: 25 * time.Millisecond},
 	} {
-		var changes int
+		var changes, transfers, tried int
 		sc.nemesis = func(c *cluster, rng *rand.Rand, stop <-chan struct{}) {
 			done := make(chan struct{})
 			mrng := rand.New(rand.NewSource(rng.Int63()))
@@ -522,6 +562,8 @@ func TestLinearizableMembershipChanges(t *testing.T) {
 			checkConfigConverges(c)
 			c.confMu.Lock()
 			changes = c.adds + c.removes
+			transfers = c.transfers
+			tried = c.tried
 			c.confMu.Unlock()
 		}
 		r := runScenario(t, sc)
@@ -531,6 +573,13 @@ func TestLinearizableMembershipChanges(t *testing.T) {
 		if changes == 0 {
 			t.Fatalf("%s: no membership change succeeded, so the scenario tested nothing", sc.name)
 		}
+		if tried == 0 {
+			t.Fatalf("%s: no leadership transfer was attempted", sc.name)
+		}
+		// Under loss and crashes a short run may see every transfer fail
+		// (time out, or the leader crash), so successes are counted over
+		// both variants.
+		totalTransfers += transfers
 	}
 }
 
