@@ -4,9 +4,12 @@ A replicated, strongly consistent key-value store built on my own implementation
 
 The point of the project was to build a distributed system and then **prove it is correct under failure**, not just that it works on a good day. So alongside the server there is a fault-injecting network, a chaos test suite, and a linearizability checker that validates every operation history the tests produce.
 
-![dashboard during a failover](docs/img/dashboard-failover.jpg)
+![dashboard during a failover and a leadership transfer](docs/img/failover.gif)
 
-*The React dashboard right after the leader (n4) was killed: n3 won the term 3 election and every node caught back up to the same commit index.*
+*The live dashboard on a 5-node cluster under a steady write load (recorded with [`scripts/record-demo.mjs`](scripts/record-demo.mjs)):*
+1. *The leader is killed with SIGKILL. The others notice and elect a new leader in a higher term, and the commit index keeps climbing.*
+2. *The dead node restarts and catches up.*
+3. *`quorumctl transfer` hands leadership off gracefully. No node goes down, and the new leader takes over in tens of milliseconds instead of an election timeout.*
 
 ## Results
 

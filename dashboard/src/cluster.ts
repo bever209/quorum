@@ -77,6 +77,20 @@ export function diffEvents(prev: Sample | null, next: Sample): ClusterEvent[] {
   return ev;
 }
 
+/**
+ * Name each endpoint's node, in endpoint order. A node that is down keeps
+ * the id it last reported from that endpoint (`known`, updated in place),
+ * so the UI shows "n3 down" instead of an anonymous slot.
+ */
+export function labelNodes(results: (NodeStatus | null)[], known: (string | undefined)[]): Sample["nodes"] {
+  const nodes: Sample["nodes"] = {};
+  results.forEach((st, i) => {
+    if (st) known[i] = st.id;
+    nodes[st?.id ?? known[i] ?? `#${i + 1}`] = st;
+  });
+  return nodes;
+}
+
 export function quorumSize(clusterSize: number): number {
   return Math.floor(clusterSize / 2) + 1;
 }
